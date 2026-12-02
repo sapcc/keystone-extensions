@@ -17,13 +17,13 @@ from __future__ import print_function
 
 from builtins import input
 
-import datetime
 import re
 
 import pbr.version
 import base64
 from oslo_config import cfg
 from oslo_log import log
+from oslo_utils import timeutils
 
 import keystone.conf
 from keystone import exception
@@ -34,10 +34,10 @@ from keystone.server import backends
 from cryptography import fernet
 
 from kubernetes import client, config
-import pyredis
 
 from cc.keystone.cmd import doctor
 from cc.keystone.cmd import bootstrap
+from cc.keystone.cmd import user_absence
 from cc.keystone.middleware import lifesaver_utils
 
 CID_REGEX = r'^[C-D|I]\d+$'
@@ -145,9 +145,7 @@ class RepairAssignments(BaseApp):
                             help='Only diagnose, no actual deletion.')
         parser.add_argument('--user-tolerance-days', default=14, type=int,
                             help=('How many days not to delete orphaned '
-                                  'user\'s assignemnts.'))
-        parser.add_argument('--redis',
-                            help='Redis instance to use.')
+                                  'user\'s assignments.'))
         return parser
 
     @staticmethod
@@ -157,7 +155,8 @@ class RepairAssignments(BaseApp):
         project_cache = {}
         user_cache = {}
         group_cache = {}
-        redis = pyredis.Client(CONF.command.redis)
+        missing_users = set()
+        user_absence.ensure_table()
 
         def get_domain(id):
             result = None
@@ -184,24 +183,12 @@ class RepairAssignments(BaseApp):
             if id not in user_cache:
                 user = identity_api.get_user(id)
                 if user:
+                    if not CONF.command.dry_run:
+                        user_absence.clear(id)
                     result = user_cache[id] = user['name']
             else:
                 result = user_cache[id]
             return result
-
-        def get_or_set_user_timestamp(id, dry_run=False):
-            PREFIX = 'user_timestamp'
-            timestamp = redis.get(f'{PREFIX}:{id}')
-            if timestamp:
-                timestamp = datetime.datetime.fromtimestamp(float(timestamp))
-            else:
-                timestamp = datetime.datetime.now()
-                if dry_run:
-                    LOG.warning(
-                        f"User {id} -> does not exist since now")
-                else:
-                    redis.set(f'{PREFIX}:{id}', timestamp.timestamp())
-            return timestamp
 
         def get_group(id):
             result = None
@@ -238,14 +225,19 @@ class RepairAssignments(BaseApp):
                 if 'group_id' in assignment:
                     get_group(assignment['group_id'])
             except exception.UserNotFound as e:
+                user_id = assignment['user_id']
+                if user_id in missing_users:
+                    continue
+                missing_users.add(user_id)
                 # user might disappear from ldap for some reason, but also
                 # might reappear. In order not to break their workflow, we give
                 # a certain tolerance to their non-existence. The tolerance
                 # is implemented via a timestamp stored for that user.
-                timestamp = get_or_set_user_timestamp(
-                    assignment['user_id'],
+                now = timeutils.utcnow()
+                timestamp = user_absence.get_or_create(
+                    user_id, now,
                     dry_run=CONF.command.dry_run)
-                delta = (datetime.datetime.now() - timestamp).days
+                delta = (now - timestamp).days
                 if delta > CONF.command.user_tolerance_days:
                     if CONF.command.dry_run:
                         LOG.warning(
@@ -257,6 +249,7 @@ class RepairAssignments(BaseApp):
                                 str(e), assignment['user_id'], assignment))
                         assignment_manager.driver.delete_user_assignments(
                             assignment['user_id'])
+                        user_absence.clear(user_id)
                 else:
                     LOG.warning(
                         ("%s -> orphaned role-assignments for user %s "

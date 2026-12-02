@@ -14,6 +14,7 @@
 
 import argparse
 import contextlib
+import datetime
 import io
 from pathlib import Path
 import sys
@@ -47,38 +48,147 @@ from keystone import exception  # noqa: E402
 class TestRepairAssignmentsMessage(unittest.TestCase):
     """RepairAssignments must log the actual error text for orphans."""
 
-    def test_orphaned_user_logs_exception_text(self):
-        identity_api = mock.Mock()
+    def setUp(self):
+        super().setUp()
+        self.identity_api = mock.Mock()
         resource_api = mock.Mock()
-        assignment_api = mock.Mock()
+        self.assignment_api = mock.Mock()
 
         resource_api.list_domains.return_value = []
-        assignment_api.list_role_assignments.return_value = [
+        self.assignment_api.list_role_assignments.return_value = [
             {'user_id': 'u1'}]
-        identity_api.get_user.side_effect = exception.UserNotFound(
+        self.identity_api.get_user.side_effect = exception.UserNotFound(
             user_id='u1')
 
         backends = {
-            'identity_api': identity_api,
+            'identity_api': self.identity_api,
             'resource_api': resource_api,
-            'assignment_api': assignment_api,
+            'assignment_api': self.assignment_api,
         }
 
-        conf = mock.Mock()
-        conf.command.dry_run = True
+        self.conf = types.SimpleNamespace(command=types.SimpleNamespace(
+            dry_run=True, user_tolerance_days=14))
+        self.now = datetime.datetime(2026, 12, 2)
+        self.store = mock.Mock(spec=cli.user_absence)
+        self.store.get_or_create.return_value = self.now
+        self.log = mock.Mock()
+        for patcher in (
+            mock.patch.object(cli.backends, 'load_backends',
+                              return_value=backends),
+            mock.patch.object(cli, 'CONF', self.conf),
+            mock.patch.object(cli, 'LOG', self.log),
+            mock.patch.object(cli, 'user_absence', self.store),
+            mock.patch.object(cli.timeutils, 'utcnow', return_value=self.now),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
-        with mock.patch.object(cli.backends, 'load_backends',
-                               return_value=backends), \
-                mock.patch.object(cli, 'CONF', conf), \
-                mock.patch.object(cli, 'LOG') as log:
-            cli.RepairAssignments.main()
+    def test_orphaned_user_logs_exception_text(self):
+        cli.RepairAssignments.main()
 
-        self.assertTrue(log.warning.called)
-        logged = log.warning.call_args[0][0]
+        self.assertTrue(self.log.warning.called)
+        logged = self.log.warning.call_args[0][0]
         # The real exception text must be present; the previous code logged
         # the always-None ``message`` attribute instead.
         self.assertIn('Could not find user', logged)
         self.assertNotIn('None ->', logged)
+
+    def test_new_orphan_starts_grace_period(self):
+        self.conf.command.dry_run = False
+        cli.RepairAssignments.main()
+        self.store.ensure_table.assert_called_once_with()
+        self.store.get_or_create.assert_called_once_with(
+            'u1', self.now, dry_run=False)
+        self.store.clear.assert_not_called()
+        self.assignment_api.driver.delete_user_assignments.assert_not_called()
+
+    def test_new_orphan_dry_run_does_not_write_or_delete(self):
+        cli.RepairAssignments.main()
+        self.store.get_or_create.assert_called_once_with(
+            'u1', self.now, dry_run=True)
+        self.store.clear.assert_not_called()
+        self.assignment_api.driver.delete_user_assignments.assert_not_called()
+
+    def test_existing_orphan_within_grace_period_is_tolerated(self):
+        self.conf.command.dry_run = False
+        self.store.get_or_create.return_value = (
+            self.now - datetime.timedelta(days=7))
+        cli.RepairAssignments.main()
+        self.store.clear.assert_not_called()
+        self.assignment_api.driver.delete_user_assignments.assert_not_called()
+        self.assertIn('is tolerated for 7 days',
+                      self.log.warning.call_args[0][0])
+
+    def test_expired_orphan_respects_dry_run(self):
+        self.store.get_or_create.return_value = (
+            self.now - datetime.timedelta(days=15))
+        delete = self.assignment_api.driver.delete_user_assignments
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                self.conf.command.dry_run = dry_run
+                cli.RepairAssignments.main()
+                if dry_run:
+                    message = 'found orphaned role-assignments'
+                    delete.assert_not_called()
+                    self.store.clear.assert_not_called()
+                else:
+                    message = 'deleting role-assignments'
+                    delete.assert_called_once_with('u1')
+                    self.store.clear.assert_called_once_with('u1')
+                logged = self.log.warning.call_args[0][0]
+                self.assertIn(message, logged)
+                self.assertIn('Could not find user', logged)
+
+    def test_reappearing_user_resets_grace_period(self):
+        self.conf.command.dry_run = False
+        self.identity_api.get_user.side_effect = None
+        self.identity_api.get_user.return_value = {'name': 'user-one'}
+        cli.RepairAssignments.main()
+        self.store.clear.assert_called_once_with('u1')
+        self.store.get_or_create.assert_not_called()
+
+    def test_reappearing_user_dry_run_preserves_tracking(self):
+        self.identity_api.get_user.side_effect = None
+        self.identity_api.get_user.return_value = {'name': 'user-one'}
+        cli.RepairAssignments.main()
+        self.store.clear.assert_not_called()
+
+    def test_duplicate_assignments_process_missing_user_once(self):
+        self.conf.command.dry_run = False
+        self.store.get_or_create.return_value = (
+            self.now - datetime.timedelta(days=15))
+        self.assignment_api.list_role_assignments.return_value = [
+            {'user_id': 'u1'}, {'user_id': 'u1'}]
+        cli.RepairAssignments.main()
+        self.store.get_or_create.assert_called_once_with(
+            'u1', self.now, dry_run=False)
+        self.assignment_api.driver.delete_user_assignments.assert_called_once_with(
+            'u1')
+        self.store.clear.assert_called_once_with('u1')
+
+    def test_table_creation_failure_prevents_cleanup(self):
+        self.store.ensure_table.side_effect = RuntimeError('permission denied')
+        with self.assertRaises(RuntimeError):
+            cli.RepairAssignments.main()
+        self.assignment_api.list_role_assignments.assert_not_called()
+        self.assignment_api.driver.delete_user_assignments.assert_not_called()
+
+    def test_ldap_failure_does_not_start_grace_period(self):
+        self.conf.command.dry_run = False
+        self.identity_api.get_user.side_effect = RuntimeError('LDAP down')
+        cli.RepairAssignments.main()
+        self.store.get_or_create.assert_not_called()
+        self.store.clear.assert_not_called()
+        self.assignment_api.driver.delete_user_assignments.assert_not_called()
+
+    def test_tolerance_argument_is_an_integer(self):
+        parser = argparse.ArgumentParser()
+        cli.RepairAssignments.add_argument_parser(parser.add_subparsers())
+        args = parser.parse_args(['repair_assignments'])
+        self.assertEqual(14, args.user_tolerance_days)
+        args = parser.parse_args(
+            ['repair_assignments', '--user-tolerance-days', '7'])
+        self.assertEqual(7, args.user_tolerance_days)
 
 
 class TestRotateSecretKeys(unittest.TestCase):
