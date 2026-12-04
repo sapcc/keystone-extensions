@@ -13,9 +13,13 @@
 # under the License.
 
 import argparse
+from pathlib import Path
+import tempfile
 import types
 import unittest
 from unittest import mock
+
+from oslo_config import cfg
 
 from cc.keystone.cmd import cli
 from cc.keystone.cmd import doctor
@@ -37,7 +41,9 @@ class TestDoctorIgnore(unittest.TestCase):
 
     def _run_doctor(self, symptoms, *arguments):
         command = self.parser.parse_args(['doctor', *arguments])
-        conf = types.SimpleNamespace(debug=False, command=command)
+        conf = types.SimpleNamespace(
+            debug=False, command=command,
+            cc_doctor=types.SimpleNamespace(ignore=[]))
         with mock.patch.object(doctor, 'CONF', conf), \
                 mock.patch.object(doctor.doctor, 'gather_symptoms',
                                   return_value=symptoms) as gather, \
@@ -50,10 +56,10 @@ class TestDoctorIgnore(unittest.TestCase):
             symptom.assert_called_once_with()
         return result.exception.code
 
-    def test_parser_defaults_to_no_ignored_symptoms(self):
+    def test_parser_defaults_to_configured_ignore_list(self):
         command = self.parser.parse_args(['doctor'])
         self.assertIs(cli.Doctor, command.cmd_class)
-        self.assertEqual([], command.ignore)
+        self.assertIsNone(command.ignore)
 
     def test_parser_accepts_repeatable_ignore(self):
         command = self.parser.parse_args([
@@ -118,6 +124,57 @@ class TestDoctorIgnore(unittest.TestCase):
     def test_no_checks_exits_successfully(self):
         status = self._run_doctor([])
         self.assertEqual(0, status)
+
+    def test_ignore_configuration_controls_exit_status(self):
+        cases = (
+            ('default', '', [], []),
+            ('empty_config', 'ignore =', [], []),
+            ('config', 'ignore = symptom_first', [], ['symptom_first']),
+            ('config_list', 'ignore = symptom_first, symptom_second', [],
+             ['symptom_first', 'symptom_second']),
+            ('cli', '', ['--ignore', 'symptom_first'], ['symptom_first']),
+            ('cli_overrides_config',
+             'ignore = symptom_first, symptom_second',
+             ['--ignore', 'symptom_second'], ['symptom_second']),
+            ('repeatable_cli_overrides_config', 'ignore = symptom_unknown',
+             ['--ignore', 'symptom_first', '--ignore', 'symptom_second'],
+             ['symptom_first', 'symptom_second']),
+        )
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(cli.keystone.conf, 'configure'), \
+                mock.patch.object(cli.keystone.conf,
+                                  'set_default_for_default_log_levels'), \
+                mock.patch.object(cli.keystone.conf, 'setup_logging'), \
+                mock.patch.object(cli.sql, 'initialize'):
+            path = Path(directory) / 'keystone.conf'
+            for name, config, arguments, ignored in cases:
+                path.write_text('[cc_doctor]\n' + config + '\n',
+                                encoding='utf-8')
+                conf = cfg.ConfigOpts()
+                conf.register_opt(cfg.BoolOpt('debug', default=False))
+                symptoms = [self._symptom('symptom_first'),
+                            self._symptom('symptom_second')]
+                with self.subTest(case=name), \
+                        mock.patch.object(cli, 'CONF', conf), \
+                        mock.patch.object(doctor, 'CONF', conf), \
+                        mock.patch.object(doctor.doctor, 'gather_symptoms',
+                                          return_value=symptoms), \
+                        mock.patch('builtins.print') as output:
+                    with self.assertRaises(SystemExit) as result:
+                        cli.main([
+                            'keystone-manage-extension',
+                            '--config-file', str(path), 'doctor',
+                        ] + arguments, config_files=[])
+                    self.assertEqual(len(ignored) < len(symptoms),
+                                     result.exception.code)
+                    for symptom in symptoms:
+                        symptom.assert_called_once_with()
+                        output.assert_any_call('\nWARNING: ' + symptom.__doc__)
+                        notice = mock.call(
+                            'Symptom %s is ignored for the exit condition.' %
+                            symptom.__name__)
+                        self.assertEqual(symptom.__name__ in ignored,
+                                         notice in output.call_args_list)
 
 
 if __name__ == '__main__':
