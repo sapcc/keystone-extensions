@@ -23,6 +23,8 @@ import types
 import unittest
 from unittest import mock
 
+from oslo_config import cfg
+
 
 # The kubernetes client is a runtime dependency of the module under test but
 # is not required for exercising the logic covered here, so provide a light
@@ -185,10 +187,50 @@ class TestRepairAssignmentsMessage(unittest.TestCase):
         parser = argparse.ArgumentParser()
         cli.RepairAssignments.add_argument_parser(parser.add_subparsers())
         args = parser.parse_args(['repair_assignments'])
-        self.assertEqual(14, args.user_tolerance_days)
+        self.assertIsNone(args.user_tolerance_days)
         args = parser.parse_args(
             ['repair_assignments', '--user-tolerance-days', '7'])
         self.assertEqual(7, args.user_tolerance_days)
+
+    def test_tolerance_configuration_controls_cleanup(self):
+        cases = (
+            ('default', '', [], 14),
+            ('config', 'user_tolerance_days = 30', [], 30),
+            ('cli', '', ['--user-tolerance-days', '7'], 7),
+            ('cli_overrides_config', 'user_tolerance_days = 30',
+             ['--user-tolerance-days', '7'], 7),
+            ('zero_cli_overrides_config', 'user_tolerance_days = 30',
+             ['--user-tolerance-days', '0'], 0),
+            ('zero_config', 'user_tolerance_days = 0', [], 0),
+        )
+        delete = self.assignment_api.driver.delete_user_assignments
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(cli.keystone.conf, 'configure'), \
+                mock.patch.object(cli.keystone.conf,
+                                  'set_default_for_default_log_levels'), \
+                mock.patch.object(cli.keystone.conf, 'setup_logging'), \
+                mock.patch.object(cli.sql, 'initialize'):
+            path = Path(directory) / 'keystone.conf'
+            for name, config, arguments, tolerance in cases:
+                path.write_text('[cc_repair_assignments]\n' + config + '\n',
+                                encoding='utf-8')
+                for elapsed in (tolerance, tolerance + 1):
+                    with self.subTest(case=name, elapsed=elapsed), \
+                            mock.patch.object(cli, 'CONF', cfg.ConfigOpts()):
+                        delete.reset_mock()
+                        self.store.clear.reset_mock()
+                        self.store.get_or_create.return_value = (
+                            self.now - datetime.timedelta(days=elapsed))
+                        cli.main([
+                            'keystone-manage-extension',
+                            '--config-file', str(path), 'repair_assignments',
+                        ] + arguments, config_files=[])
+                        if elapsed > tolerance:
+                            delete.assert_called_once_with('u1')
+                            self.store.clear.assert_called_once_with('u1')
+                        else:
+                            delete.assert_not_called()
+                            self.store.clear.assert_not_called()
 
 
 class TestRotateSecretKeys(unittest.TestCase):

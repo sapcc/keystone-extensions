@@ -143,13 +143,19 @@ class RepairAssignments(BaseApp):
         parser = super(RepairAssignments, cls).add_argument_parser(subparsers)
         parser.add_argument('--dry-run', default=False, action='store_true',
                             help='Only diagnose, no actual deletion.')
-        parser.add_argument('--user-tolerance-days', default=14, type=int,
+        parser.add_argument('--user-tolerance-days', default=None, type=int,
                             help=('How many days not to delete orphaned '
-                                  'user\'s assignments.'))
+                                  'user\'s assignments. Overrides '
+                                  '[cc_repair_assignments] user_tolerance_days '
+                                  'in the config file (default: 14).'))
         return parser
 
     @staticmethod
     def main():
+        user_tolerance_days = CONF.command.user_tolerance_days
+        if user_tolerance_days is None:
+            user_tolerance_days = CONF.cc_repair_assignments.user_tolerance_days
+
         # caches
         domain_cache = {}
         project_cache = {}
@@ -238,7 +244,7 @@ class RepairAssignments(BaseApp):
                     user_id, now,
                     dry_run=CONF.command.dry_run)
                 delta = (now - timestamp).days
-                if delta > CONF.command.user_tolerance_days:
+                if delta > user_tolerance_days:
                     if CONF.command.dry_run:
                         LOG.warning(
                             "%s -> found orphaned role-assignments for user %s (%s)" % (
@@ -571,6 +577,10 @@ command_opt = cfg.SubCommandOpt('command',
 
 def main(argv=None, config_files=None):
     CONF.register_cli_opt(command_opt)
+    CONF.register_opt(
+        cfg.IntOpt('user_tolerance_days', default=14,
+                   help='How many days to retain assignments for missing users.'),
+        group='cc_repair_assignments')
 
     keystone.conf.configure()
     sql.initialize()

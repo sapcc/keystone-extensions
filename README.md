@@ -30,6 +30,33 @@ Install the python package into the keystone (virtual) environment
     pip install git+https://github.com/sapcc/keystone-extensions.git
 
 
+### The repair_assignments command
+
+Missing users receive a grace period (default: 14 days), configurable in
+`keystone.conf`:
+
+```ini
+[cc_repair_assignments]
+user_tolerance_days = 14
+```
+
+The `--user-tolerance-days` command line argument overrides this setting:
+
+```sh
+keystone-manage-extension --config-file /etc/keystone/keystone.conf \
+  repair_assignments --user-tolerance-days 7
+```
+
+The first observed absence is stored in the
+`cc_ldap_user_absence` SQL table using Keystone's configured database connection;
+Redis is not required. The command creates this table automatically if missing,
+so its database user needs `CREATE` permission for the first run, plus normal
+read/write permissions afterwards. No separate migration command is needed.
+
+Tracking is cleared when a user is found again or their assignments are
+successfully deleted. `--dry-run` can be used to simulate the action without making any modifications.
+
+
 ### The doctor command
 
 Run the installed Keystone deployment checks with support for ignoring selected
