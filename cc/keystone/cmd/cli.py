@@ -23,6 +23,7 @@ import pbr.version
 import base64
 from oslo_config import cfg
 from oslo_log import log
+from oslo_utils import timeutils
 
 import keystone.conf
 from keystone import exception
@@ -36,6 +37,7 @@ from kubernetes import client, config
 
 from cc.keystone.cmd import doctor
 from cc.keystone.cmd import bootstrap
+from cc.keystone.cmd import user_absence
 from cc.keystone.middleware import lifesaver_utils
 
 CID_REGEX = r'^[C-D|I]\d+$'
@@ -70,7 +72,7 @@ class Doctor(BaseApp):
                  'report warnings to stdout. Overrides [cc_doctor] ignore '
                  'in the config file (default: no ignored checks).')
         return parser
-        
+
     @staticmethod
     def main():
         raise SystemExit(doctor.diagnose())
@@ -142,15 +144,26 @@ class RepairAssignments(BaseApp):
         parser = super(RepairAssignments, cls).add_argument_parser(subparsers)
         parser.add_argument('--dry-run', default=False, action='store_true',
                             help='Only diagnose, no actual deletion.')
+        parser.add_argument('--user-tolerance-days', default=None, type=int,
+                            help=('How many days not to delete orphaned '
+                                  'user\'s assignments. Overrides '
+                                  '[cc_repair_assignments] user_tolerance_days '
+                                  'in the config file (default: 14).'))
         return parser
 
     @staticmethod
     def main():
+        user_tolerance_days = CONF.command.user_tolerance_days
+        if user_tolerance_days is None:
+            user_tolerance_days = CONF.cc_repair_assignments.user_tolerance_days
+
         # caches
         domain_cache = {}
         project_cache = {}
         user_cache = {}
         group_cache = {}
+        missing_users = set()
+        user_absence.ensure_table()
 
         def get_domain(id):
             result = None
@@ -177,6 +190,8 @@ class RepairAssignments(BaseApp):
             if id not in user_cache:
                 user = identity_api.get_user(id)
                 if user:
+                    if not CONF.command.dry_run:
+                        user_absence.clear(id)
                     result = user_cache[id] = user['name']
             else:
                 result = user_cache[id]
@@ -217,17 +232,36 @@ class RepairAssignments(BaseApp):
                 if 'group_id' in assignment:
                     get_group(assignment['group_id'])
             except exception.UserNotFound as e:
-                if CONF.command.dry_run:
-                    LOG.warning(
-                        "%s -> found orphaned role-assignments for user %s (%s)" % (
-                            str(e), assignment['user_id'], assignment))
+                user_id = assignment['user_id']
+                if user_id in missing_users:
+                    continue
+                missing_users.add(user_id)
+                # user might disappear from ldap for some reason, but also
+                # might reappear. In order not to break their workflow, we give
+                # a certain tolerance to their non-existence. The tolerance
+                # is implemented via a timestamp stored for that user.
+                now = timeutils.utcnow()
+                timestamp = user_absence.get_or_create(
+                    user_id, now,
+                    dry_run=CONF.command.dry_run)
+                delta = (now - timestamp).days
+                if delta > user_tolerance_days:
+                    if CONF.command.dry_run:
+                        LOG.warning(
+                            "%s -> found orphaned role-assignments for user %s (%s)" % (
+                                str(e), assignment['user_id'], assignment))
+                    else:
+                        LOG.warning(
+                            "%s -> deleting role-assignments for user %s (%s)" % (
+                                str(e), assignment['user_id'], assignment))
+                        assignment_manager.driver.delete_user_assignments(
+                            assignment['user_id'])
+                        user_absence.clear(user_id)
                 else:
                     LOG.warning(
-                        "%s -> deleting role-assignments for user %s (%s)" % (
-                            str(e), assignment['user_id'], assignment))
-                    assignment_manager.driver.delete_user_assignments(
-                        assignment['user_id'])
-
+                        ("%s -> orphaned role-assignments for user %s "
+                         "(%s) is tolerated for %s days") % (
+                            str(e), assignment['user_id'], assignment, delta))
             except exception.GroupNotFound as e:
                 if CONF.command.dry_run:
                     LOG.warning(
@@ -550,6 +584,10 @@ def main(argv=None, config_files=None):
                          'doctor exit status. Ignored checks still run and '
                          'report warnings to stdout.'),
         group='cc_doctor')
+    CONF.register_opt(
+        cfg.IntOpt('user_tolerance_days', default=14,
+                   help='How many days to retain assignments for missing users.'),
+        group='cc_repair_assignments')
 
     keystone.conf.configure()
     sql.initialize()
