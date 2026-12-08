@@ -68,11 +68,19 @@ keystone-manage-extension --config-file /etc/keystone/keystone.conf doctor \
   --ignore symptom_debug_mode_is_enabled
 ```
 
-Each `--ignore` takes an exact check function name, including the `symptom_`
-prefix. Ignored checks still run and print their warnings, followed by a notice
-that they are ignored for the exit condition. The command exits with status 1 if
-any non-ignored symptom is found, or 0 otherwise. Without `--ignore`, it behaves
-like `keystone-manage doctor`.
+Alternatively, configure a comma-separated list in `keystone.conf`:
+
+```ini
+[cc_doctor]
+ignore = symptom_caching_disabled, symptom_debug_mode_is_enabled
+```
+
+The `--ignore` command line arguments override the entire configured list.
+Each entry takes an exact check function name, including the `symptom_` prefix.
+Ignored checks still run and print their warnings, followed by a notice that
+they are ignored for the exit condition. The command exits with status 1 if any
+non-ignored symptom is found, or 0 otherwise. With neither `--ignore` nor a
+configured ignore list, it behaves like `keystone-manage doctor`.
 
 
 ### Identity Driver

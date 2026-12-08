@@ -21,6 +21,10 @@ CONF = keystone.conf.CONF
 
 def diagnose():
     """Report all matching symptoms, returning true for any not ignored."""
+    ignore = CONF.command.ignore
+    if ignore is None:
+        ignore = CONF.cc_doctor.ignore
+
     symptoms_found = False
 
     for symptom in doctor.gather_symptoms():
@@ -31,7 +35,7 @@ def diagnose():
         if symptom():
             print(_('\nWARNING: %s') % _(symptom.__doc__))
 
-            if symptom.__name__ in CONF.command.ignore:
+            if symptom.__name__ in ignore:
                 print(_('Symptom %s is ignored for the exit condition.') %
                       symptom.__name__)
             else:
