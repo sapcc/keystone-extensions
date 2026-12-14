@@ -85,104 +85,168 @@ The driver extends the standard keystone LDAP driver, so all [configuration
 options of the LDAP driver](http://docs.openstack.org/developer/keystone/configuration.html#configuring-the-ldap-identity-provider) also apply to the CC_AD driver.
 
 
-### The cc_clearance policy checks
+### The cc_clearance policy check
 
-The plugin provides two checks. Use both in Keystone policy.
+This plugin adds the `cc_clearance:recipient` policy check. Combine it with
+admin-domain rules in `policy.yaml` so admin-domain grants stay inside admin
+domains and only cleared `ccadmin` recipients get roles outside a short role
+list.
 
-#### Keep admin access in admin domains
+#### Configure the plugin
 
-`cc_clearance:domain_boundary` checks where a role is being assigned:
+Add a `[cc_clearance]` section to `keystone.conf` and restart Keystone:
 
-- On a project in `Default` or `ccadmin`, the user or group getting the role must
-  belong to either `Default` or `ccadmin`.
-- The same rule applies to roles assigned on those domains, including inherited
-  roles, and to system-wide roles.
-- On projects and domains elsewhere, this check passes. The usual Keystone
-  permission checks still apply.
+```ini
+[cc_clearance]
+restricted_domain_id = <ccadmin-domain-id>
+clearance_group = SCI_OPENSTACK_EU-DE-1_CCADMIN-DOMAIN_USER
+```
 
-For now, `Default` and `ccadmin` are fixed in the code as the admin domains. These
-names match the domains listed in eu-de-1's `adminDomainIds` setting. The plugin
-does not read that setting yet. Service accounts in `Default` can still receive
-roles in `ccadmin`, and recipients in `ccadmin` can receive roles in `Default`.
-Users from other domains cannot receive even `member` on an admin-domain project.
+- `restricted_domain_id` is the immutable domain ID of `ccadmin` in the region.
+- `clearance_group` is the AD group name that grants clearance in that domain.
 
-The domain boundary protects grants in both admin domains. The clearance check
-below applies only to recipients in `ccadmin`.
+If either setting is missing or empty, `cc_clearance:recipient` logs an error
+and returns `false`.
 
-#### Limit roles for uncleared ccadmin users
+#### Limit roles for uncleared ccadmin recipients
 
 `cc_clearance:recipient` checks who is getting a role:
 
-- Users in the AD clearance group can receive any role allowed by the usual
-  Keystone rules.
-- Other users in `ccadmin` can receive only the roles listed in policy.
-- Users and groups outside `ccadmin` pass the clearance check. They must still
-  pass the domain check above.
+- Users in the configured AD clearance group pass and can receive any role
+  allowed by the usual Keystone rules.
+- Technical users in the restricted domain whose username starts with `TCC_`
+  pass without an AD clearance check. Other technical-user prefixes (such as
+  `TM3_`) still need AD clearance.
+- Other users in the restricted domain can receive only the roles listed in
+  policy.
+- For groups in the restricted domain, only the clearance group itself passes.
+  Other groups, including operational `ccadmin` groups, stay limited to the
+  short role list through the HTTP API even if all their current members are
+  cleared. Seed operational group grants through `keystone-manage-extension
+  bootstrap` instead.
+- Users and groups outside the restricted domain pass `cc_clearance:recipient`.
+  They must still pass the admin-domain boundary rules below.
 
-For the clearance check, the domain name `ccadmin` and the AD group name
-`SCI_OPENSTACK_EU-DE-1_CCADMIN-DOMAIN_USER` are fixed in the code. This is the group
-used for eu-de-1 ccadmin access. The check uses Keystone's existing AD connection
-to look up the group and its members.
+The check uses Keystone's existing AD connection and queries only the user's
+membership for `clearance_group` instead of listing every member of the group.
+If recipient details are missing or ambiguous, or if a directory lookup fails,
+the check returns `false`.
 
-For groups in `ccadmin`, only the clearance group itself passes. Other groups
-are limited to the small role list, even if all their current members are
-cleared. A grant belongs to the group and also applies to members added later.
+The clearance check follows the recipient's domain. A role given to a `ccadmin`
+user is checked even if the target project is in another domain. The caller
+must still have permission to grant the role.
 
-If user or group details are missing, or a lookup fails, the check returns false.
-Being in a technical-user login group does not count as clearance.
+#### Keep admin access in admin domains via policy.yaml
 
-The clearance check uses the domain where the user or group belongs. For example,
-a role given to a `ccadmin` user is checked even if the project is in another
-domain. The person giving the role must still have permission to do so.
+Keep the admin-domain boundary in `policy.yaml`, built from the same
+`adminDomainIds` list already used by the region (for example `default` and
+`<ccadmin-domain-id>`).
 
-#### Enable the checks
-
-Install the updated package, add the rules below to the chosen region's policy
-file, and restart the Keystone workers. Keystone loads the plugin automatically;
-no Keystone code changes are needed.
-
-Choose the roles that uncleared users and other `ccadmin` groups may receive.
-For example:
+Reuse the existing `admin_domain_recipient` rule built from `adminDomainIds`
+(do not define a duplicate `admin_domain_recipient` key). Add these rules using
+the same domain IDs:
 
 ```yaml
+admin_domain_user: >-
+  'default':%(target.user.domain_id)s or
+  '<ccadmin-domain-id>':%(target.user.domain_id)s
+admin_domain_group: >-
+  'default':%(target.group.domain_id)s or
+  '<ccadmin-domain-id>':%(target.group.domain_id)s
+admin_domain_target: >-
+  'default':%(target.project.domain_id)s or
+  '<ccadmin-domain-id>':%(target.project.domain_id)s or
+  'default':%(target.project.id)s or
+  '<ccadmin-domain-id>':%(target.project.id)s or
+  'default':%(target.domain.id)s or
+  '<ccadmin-domain-id>':%(target.domain.id)s
+admin_domain_grant_ok: "not rule:admin_domain_target or rule:admin_domain_recipient"
+admin_domain_group_membership_ok: "not rule:admin_domain_group or rule:admin_domain_user"
+```
+
+Matching `target.project.id` as well as `target.project.domain_id` catches
+requests that pass an admin domain ID as `project_id` (where Keystone returns a
+domain row with `is_domain=True` and `domain_id=None`).
+
+Choose the global roles that uncleared `ccadmin` users and other `ccadmin`
+groups may receive on ordinary projects. Require `None:%(target.role.domain_id)s`
+so domain-specific roles with the same name do not match, and block narrow
+roles on `blocklist_projects` (`cloud_admin`), `Default`, and domain-level
+`ccadmin` targets:
+
+```yaml
+ccadmin_narrow_role_names: >-
+  None:%(target.role.domain_id)s and (
+    'registry_viewer':%(target.role.name)s or
+    'registry_pusher':%(target.role.name)s or
+    'objectstore_viewer':%(target.role.name)s or
+    'objectstore_admin':%(target.role.name)s
+  )
+ccadmin_narrow_role_blocked_target: >-
+  rule:blocklist_projects or
+  'default':%(target.project.domain_id)s or
+  'default':%(target.project.id)s or
+  'default':%(target.domain.id)s or
+  '<ccadmin-domain-id>':%(target.project.id)s or
+  '<ccadmin-domain-id>':%(target.domain.id)s
 ccadmin_narrow_roles: >-
-  'registry_viewer':%(target.role.name)s or
-  'registry_pusher':%(target.role.name)s or
-  'objectstore_viewer':%(target.role.name)s or
-  'objectstore_admin':%(target.role.name)s
+  rule:ccadmin_narrow_role_names and
+  not rule:ccadmin_narrow_role_blocked_target
 ccadmin_recipient_ok: "rule:ccadmin_narrow_roles or cc_clearance:recipient"
 ```
 
-Decide which roles to allow and where they may be assigned. Add both checks to
-the existing rules for assigning roles:
+#### Enable the rules
+
+Install the updated package, add `[cc_clearance]` to `keystone.conf`, update
+the region's policy file as below, and restart the Keystone workers. Keystone
+loads the plugin automatically; no Keystone code changes are needed.
+
+For `identity:create_grant` (which covers ordinary and inherited project and
+domain grants):
 
 ```text
 (<current rule>)
-and cc_clearance:domain_boundary
+and rule:admin_domain_grant_ok
 and rule:ccadmin_recipient_ok
 ```
 
-Do this for:
+For `identity:create_system_grant_for_user` and
+`identity:create_system_grant_for_group` (do not allow `ccadmin_narrow_roles`
+on system grants):
 
-- `identity:create_grant`
-- `identity:create_system_grant_for_user`
-- `identity:create_system_grant_for_group`
+```text
+(<current rule>)
+and rule:admin_domain_recipient
+and cc_clearance:recipient
+```
+
+For `identity:add_user_to_group` (`PUT /v3/groups/{group_id}/users/{user_id}`),
+stop non-admin SQL users from being added to admin-domain SQL groups:
+
+```text
+(<current rule>)
+and rule:admin_domain_group_membership_ok
+```
 
 Keep the whole current rule inside the parentheses, including the existing
-`adminDomainIds` and role-blocklist checks. Both new checks must pass even when
-a cloud administrator gives someone a role. Keep `cc_clearance:domain_boundary`
-outside the allowed-role condition so that an allowed role cannot bypass it.
-`identity:create_grant` covers both ordinary and inherited project/domain roles.
+`adminDomainIds` rules. `admin_domain_grant_ok` covers
+`restricted_project_grant_ok` for `cloud_admin`, while
+`blocklisted_role_grant_ok` is still needed so `cloud_*` roles cannot be
+granted to tenant users on tenant projects. Keep `rule:admin_domain_grant_ok`
+and `rule:admin_domain_recipient` outside `rule:ccadmin_recipient_ok` so a
+narrow role cannot bypass the admin-domain boundary.
 
 #### What this checks
 
-These checks run when a role is assigned through the Keystone API:
+These checks run when roles or SQL group memberships are changed through the
+Keystone HTTP API:
 
-- The clearance check uses AD membership when a user receives a role.
-  Later membership changes need separate monitoring.
-- They do not remove old assignments, change implied roles or revoke tokens.
-- Bootstrap and other direct calls to Keystone's internal managers skip API
-  policy checks.
+- The clearance check reads AD membership when a role is assigned. Later
+  membership changes need separate monitoring.
+- They do not remove old assignments, change implied roles, or revoke tokens.
+- Bootstrap (`keystone-manage bootstrap`, `keystone-manage-extension bootstrap`)
+  and other direct calls to Keystone's internal managers skip API policy
+  checks.
 
 
 ### The cc_password, cc_radius and cc_x509 auth plugins
