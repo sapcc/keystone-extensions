@@ -413,41 +413,34 @@ class ClearanceGrantTests(unittest.TestCase):
         grantor = dict(self.grantor, user_id='uncleared-user')
         self.assertTrue(self.allowed('cleared-user', grantor=grantor))
 
-    def test_clearance_group_can_receive_powerful_roles(self):
-        for scope in ('project', 'domain'):
-            for domain in (DEFAULT, CCADMIN, TENANT_ONE):
-                with self.subTest(scope=scope, domain=domain):
-                    self.assertTrue(self.allowed(
-                        'clearance-group', scope=scope, domain=domain))
-        self.assertTrue(self.allowed('clearance-group', scope='system'))
+    def test_ccadmin_groups_can_receive_powerful_roles(self):
+        # cc_ldap only exposes ccadmin group membership to cleared users and
+        # TCC_* technical users, so operational and other ccadmin groups can
+        # receive roles safely through the API.
+        for group in ('clearance-group', 'cloud-admins-group',
+                      'api-support-group', 'domain-admins-group',
+                      'other-cleared-group', 'other-mixed-group',
+                      'other-empty-group'):
+            for scope in ('project', 'domain'):
+                for domain in (DEFAULT, CCADMIN, TENANT_ONE):
+                    with self.subTest(group=group, scope=scope, domain=domain):
+                        self.assertTrue(self.allowed(
+                            group, scope=scope, domain=domain))
+            with self.subTest(group=group, scope='cloud_admin'):
+                self.assertTrue(self.allowed(
+                    group, domain=CCADMIN, project_id=CLOUD_ADMIN_PROJECT))
+            with self.subTest(group=group, scope='system'):
+                self.assertTrue(self.allowed(group, scope='system'))
+
+    def test_group_with_mismatched_directory_domain_is_denied(self):
+        target = self.target('tenant-one-group', domain=CCADMIN)
+        # Claim ccadmin in the target while directory still reports TENANT_ONE.
+        target['target.group.domain_id'] = CCADMIN
+        self.assertFalse(self.authorize(target))
 
     def test_clearance_group_does_not_need_current_members_for_a_grant(self):
         self.identity.members['clearance-group'].clear()
         self.assertTrue(self.allowed('clearance-group'))
-
-    def test_operational_and_other_ccadmin_groups_cannot_receive_powerful_roles(self):  # noqa: E501
-        for group in ('cloud-admins-group', 'api-support-group',
-                      'domain-admins-group', 'other-cleared-group',
-                      'other-mixed-group', 'other-empty-group',
-                      'wrong-case-clearance-group'):
-            for scope in ('project', 'domain', 'system'):
-                with self.subTest(group=group, scope=scope):
-                    self.assertFalse(self.allowed(group, scope=scope))
-            with self.subTest(group=group, scope='system_narrow'):
-                self.assertFalse(self.allowed(
-                    group, scope='system', role='registry_viewer'))
-
-    def test_other_ccadmin_groups_can_receive_narrow_roles_on_projects(self):
-        for group in ('cloud-admins-group', 'other-cleared-group',
-                      'other-mixed-group', 'other-empty-group'):
-            for role in ('registry_viewer', 'objectstore_viewer'):
-                with self.subTest(group=group, role=role):
-                    self.assertTrue(self.allowed(group, role=role))
-
-    def test_adding_cleared_members_does_not_approve_another_group(self):
-        self.assertFalse(self.allowed('other-empty-group'))
-        self.identity.members['other-empty-group'].add('cleared-user')
-        self.assertFalse(self.allowed('other-empty-group'))
 
     def test_membership_loss_blocks_new_powerful_user_grants(self):
         self.assertTrue(self.allowed('cleared-user'))

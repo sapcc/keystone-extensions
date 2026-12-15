@@ -35,6 +35,12 @@ LOG = log.getLogger(__name__)
 TECHNICAL_USER_REGEX = re.compile(r'^TCC_.+')
 
 
+def is_technical_user(user_name):
+    """Return True when user_name matches a ccadmin TCC_ technical user."""
+    return isinstance(user_name, str) and bool(
+        TECHNICAL_USER_REGEX.match(user_name))
+
+
 def register_opts(conf=None):
     """Register [cc_clearance] options on a Keystone config object."""
     if conf is None:
@@ -140,9 +146,7 @@ class ClearanceCheck(policy.Check):
             user = identity.get_user(recipient_id)
             if user.get('domain_id') != restricted_domain_id:
                 return False
-            user_name = user.get('name')
-            if isinstance(user_name, str) and TECHNICAL_USER_REGEX.match(
-                    user_name):
+            if is_technical_user(user.get('name')):
                 return True
 
             hints = driver_hints.Hints()
@@ -154,9 +158,7 @@ class ClearanceCheck(policy.Check):
                     return True
             return False
 
-        # Only the clearance group itself passes. Operational ccadmin groups
-        # stay limited to the policy allowlist; seed their grants via
-        # bootstrap instead of the HTTP API.
+        # cc_ldap hides ccadmin group membership from uncleared users, so any
+        # existing ccadmin group can receive roles safely through the API.
         group = identity.get_group(recipient_id)
-        return (group.get('name') == clearance_group and
-                group.get('domain_id') == restricted_domain_id)
+        return group.get('domain_id') == restricted_domain_id

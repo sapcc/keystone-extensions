@@ -1,0 +1,436 @@
+# Copyright 2026 SAP SE
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+
+"""Test clearance-gated AD group membership in the cc_ldap identity driver."""
+
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+from oslo_config import cfg
+
+from keystone.common import driver_hints
+from keystone import exception
+
+from cc.keystone import clearance
+from cc.keystone.identity.backends import cc_ldap
+
+
+CCADMIN = '582d6603e91d4d3d8193fa9160a599f0'
+MONSOON3 = 'monsoon3-domain-id'
+CLEARANCE_GROUP = 'SCI_OPENSTACK_EU-DE-1_CCADMIN-DOMAIN_USER'
+
+
+class _FakeUserApi:
+    """In-memory LDAP UserApi backing cc_ldap tests."""
+
+    def __init__(self, users):
+        self._users = users
+
+    def get(self, user_id):
+        if user_id not in self._users:
+            raise exception.UserNotFound(user_id=user_id)
+        return self._users[user_id].copy()
+
+    def get_filtered(self, user_id):
+        user = self.get(user_id)
+        user.pop('dn', None)
+        return user
+
+    def _dn_to_id(self, user_dn):
+        for user_id, ref in self._users.items():
+            if ref['dn'] == user_dn:
+                return user_id
+        return user_dn
+
+
+class _FakeGroupApi:
+    """In-memory LDAP GroupApi tracking queries and simulating AD filters."""
+
+    def __init__(self, groups, members, members_are_ids=False):
+        self._groups = groups
+        self.members = members
+        self.members_are_ids = members_are_ids
+        self.user_group_queries = []
+        self.group_member_queries = []
+
+    def get(self, group_id):
+        if group_id not in self._groups:
+            raise exception.GroupNotFound(group_id=group_id)
+        return self._groups[group_id].copy()
+
+    def get_filtered(self, group_id):
+        return self.get(group_id)
+
+    def get_filtered_by_name(self, name):
+        # Active Directory name matching is case-insensitive.
+        for group in self._groups.values():
+            if group['name'].lower() == name.lower():
+                return group.copy()
+        raise exception.GroupNotFound(group_id=name)
+
+    def list_user_groups_filtered(self, user_key, hints):
+        self.user_group_queries.append((user_key, hints))
+        matched = []
+        for group_id, member_keys in self.members.items():
+            if user_key not in member_keys:
+                continue
+            group = self._groups[group_id]
+            if self._matches_hints(group, hints):
+                matched.append(group.copy())
+        return matched
+
+    def list_group_users(self, group_id):
+        self.group_member_queries.append(group_id)
+        if group_id not in self._groups:
+            raise exception.GroupNotFound(group_id=group_id)
+        return list(self.members.get(group_id, ()))
+
+    @staticmethod
+    def _matches_hints(group, hints):
+        if not hints:
+            return True
+        for entry in hints.filters:
+            if entry['name'] != 'name' or entry['comparator'] != 'equals':
+                continue
+            actual = group.get('name', '')
+            expected = entry['value']
+            if entry['case_sensitive']:
+                if actual != expected:
+                    return False
+            elif actual.lower() != expected.lower():
+                return False
+        return True
+
+
+def _make_driver(users, groups, members, members_are_ids=False):
+    """Build a cc_ldap.Identity instance without a live LDAP server."""
+    driver = cc_ldap.Identity.__new__(cc_ldap.Identity)
+    driver.conf = SimpleNamespace(
+        ldap=SimpleNamespace(group_members_are_ids=members_are_ids))
+    driver.user = _FakeUserApi(users)
+    driver.group = _FakeGroupApi(groups, members,
+                                 members_are_ids=members_are_ids)
+    return driver
+
+
+class TestCcLdapClearance(unittest.TestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.users = {
+            'I123456': {'id': 'I123456', 'name': 'I123456',
+                        'dn': 'CN=I123456,OU=Identities'},
+            'I999999': {'id': 'I999999', 'name': 'I999999',
+                        'dn': 'CN=I999999,OU=Identities'},
+            'C888888': {'id': 'C888888', 'name': 'C888888',
+                        'dn': 'CN=C888888,OU=Identities'},
+            'TCC_BM_ANSL': {'id': 'TCC_BM_ANSL', 'name': 'TCC_BM_ANSL',
+                            'dn': 'CN=TCC_BM_ANSL,OU=Identities'},
+            'TM3_I550476_04': {'id': 'TM3_I550476_04',
+                               'name': 'TM3_I550476_04',
+                               'dn': 'CN=TM3_I550476_04,OU=Identities'},
+        }
+        self.groups = {
+            'clearance-grp': {'id': 'clearance-grp', 'name': CLEARANCE_GROUP},
+            'wrong-case-grp': {'id': 'wrong-case-grp',
+                               'name': CLEARANCE_GROUP.lower()},
+            'cloud-admins': {'id': 'cloud-admins',
+                             'name': 'CCADMIN_CLOUD_ADMINS'},
+            'api-support': {'id': 'api-support',
+                            'name': 'CCADMIN_API_SUPPORT'},
+        }
+        self.members = {
+            'clearance-grp': {'CN=I123456,OU=Identities'},
+            'wrong-case-grp': {'CN=C888888,OU=Identities'},
+            'cloud-admins': {
+                'CN=I123456,OU=Identities',
+                'CN=I999999,OU=Identities',
+                'CN=C888888,OU=Identities',
+                'CN=TCC_BM_ANSL,OU=Identities',
+                'CN=TM3_I550476_04,OU=Identities',
+            },
+            'api-support': {
+                'CN=I123456,OU=Identities',
+                'CN=I999999,OU=Identities',
+            },
+        }
+        self.ccadmin_driver = _make_driver(
+            self.users, self.groups, self.members)
+        self.monsoon_driver = _make_driver(
+            self.users, self.groups, self.members)
+
+        self.domain_configs = {
+            CCADMIN: {'driver': self.ccadmin_driver},
+            MONSOON3: {'driver': self.monsoon_driver},
+        }
+        providers = SimpleNamespace(
+            identity_api=SimpleNamespace(domain_configs=self.domain_configs))
+        provider_patch = mock.patch.object(cc_ldap, 'PROVIDERS', providers)
+        provider_patch.start()
+        self.addCleanup(provider_patch.stop)
+
+        self.conf = cfg.ConfigOpts()
+        self.conf([], default_config_files=[])
+        clearance.register_opts(self.conf)
+        self.conf.set_override('restricted_domain_id', CCADMIN,
+                               group='cc_clearance')
+        self.conf.set_override('clearance_group', CLEARANCE_GROUP,
+                               group='cc_clearance')
+        self.addCleanup(self.conf.clear_override, 'restricted_domain_id',
+                        group='cc_clearance')
+        self.addCleanup(self.conf.clear_override, 'clearance_group',
+                        group='cc_clearance')
+        conf_patch = mock.patch.object(cc_ldap, 'CONF', self.conf)
+        conf_patch.start()
+        self.addCleanup(conf_patch.stop)
+
+    def test_uncleared_global_admin_inherits_no_ccadmin_groups(self):
+        groups = self.ccadmin_driver.list_groups_for_user(
+            'I999999', driver_hints.Hints())
+        self.assertEqual([], groups)
+        # Single LDAP query for unfiltered group lookup.
+        self.assertEqual(1, len(self.ccadmin_driver.group.user_group_queries))
+
+    def test_filtered_group_lookup_cannot_bypass_clearance(self):
+        for group_name in ('CCADMIN_CLOUD_ADMINS', CLEARANCE_GROUP):
+            with self.subTest(group_name=group_name):
+                hints = driver_hints.Hints()
+                hints.add_filter('name', group_name, case_sensitive=False)
+                groups = self.ccadmin_driver.list_groups_for_user(
+                    'I999999', hints)
+                self.assertEqual([], groups)
+
+    def test_cleared_admin_keeps_all_operational_groups(self):
+        groups = self.ccadmin_driver.list_groups_for_user(
+            'I123456', driver_hints.Hints())
+        names = {group['name'] for group in groups}
+        self.assertEqual(
+            {CLEARANCE_GROUP, 'CCADMIN_CLOUD_ADMINS', 'CCADMIN_API_SUPPORT'},
+            names)
+        # No extra LDAP query needed when checking unfiltered groups.
+        self.assertEqual(1, len(self.ccadmin_driver.group.user_group_queries))
+
+        # Filtered lookup for operational group or clearance group works.
+        for group_name in ('CCADMIN_CLOUD_ADMINS', CLEARANCE_GROUP):
+            with self.subTest(group_name=group_name):
+                hints = driver_hints.Hints()
+                hints.add_filter('name', group_name, case_sensitive=False)
+                filtered = self.ccadmin_driver.list_groups_for_user(
+                    'I123456', hints)
+                self.assertEqual([group_name], [g['name'] for g in filtered])
+
+    def test_losing_clearance_immediately_drops_operational_groups(self):
+        self.assertTrue(self.ccadmin_driver.list_groups_for_user(
+            'I123456', driver_hints.Hints()))
+        self.ccadmin_driver.check_user_in_group('I123456', 'cloud-admins')
+
+        # Remove user from clearance group while leaving them in global
+        # CCADMIN_CLOUD_ADMINS.
+        self.members['clearance-grp'].remove('CN=I123456,OU=Identities')
+
+        self.assertEqual([], self.ccadmin_driver.list_groups_for_user(
+            'I123456', driver_hints.Hints()))
+        self.assertRaises(
+            exception.NotFound,
+            self.ccadmin_driver.check_user_in_group, 'I123456', 'cloud-admins')
+        users = self.ccadmin_driver.list_users_in_group(
+            'cloud-admins', driver_hints.Hints())
+        self.assertNotIn('I123456', {user['id'] for user in users})
+
+    def test_tcc_technical_user_keeps_groups_while_tm3_is_filtered(self):
+        tcc_groups = self.ccadmin_driver.list_groups_for_user(
+            'TCC_BM_ANSL', driver_hints.Hints())
+        self.assertEqual(['CCADMIN_CLOUD_ADMINS'],
+                         [group['name'] for group in tcc_groups])
+        self.ccadmin_driver.check_user_in_group('TCC_BM_ANSL', 'cloud-admins')
+
+        tm3_groups = self.ccadmin_driver.list_groups_for_user(
+            'TM3_I550476_04', driver_hints.Hints())
+        self.assertEqual([], tm3_groups)
+        self.assertRaises(
+            exception.NotFound,
+            self.ccadmin_driver.check_user_in_group,
+            'TM3_I550476_04', 'cloud-admins')
+
+    def test_wrong_case_clearance_group_does_not_grant_clearance(self):
+        self.assertEqual([], self.ccadmin_driver.list_groups_for_user(
+            'C888888', driver_hints.Hints()))
+        self.assertRaises(
+            exception.NotFound,
+            self.ccadmin_driver.check_user_in_group, 'C888888', 'cloud-admins')
+
+    def test_check_user_in_group_enforces_clearance_and_preserves_errors(self):
+        self.ccadmin_driver.check_user_in_group('I123456', 'cloud-admins')
+        self.assertRaises(
+            exception.NotFound,
+            self.ccadmin_driver.check_user_in_group, 'I999999', 'cloud-admins')
+        self.assertRaises(
+            exception.UserNotFound,
+            self.ccadmin_driver.check_user_in_group, 'missing', 'cloud-admins')
+        self.assertRaises(
+            exception.GroupNotFound,
+            self.ccadmin_driver.check_user_in_group, 'I999999', 'missing-grp')
+
+    def test_list_users_in_group_hides_uncleared_users(self):
+        users = self.ccadmin_driver.list_users_in_group(
+            'cloud-admins', driver_hints.Hints())
+        self.assertEqual({'I123456', 'TCC_BM_ANSL'},
+                         {user['id'] for user in users})
+
+        # Listing the clearance group itself does not need a second query.
+        self.ccadmin_driver.group.group_member_queries.clear()
+        cleared_users = self.ccadmin_driver.list_users_in_group(
+            'clearance-grp', driver_hints.Hints())
+        self.assertEqual({'I123456'}, {user['id'] for user in cleared_users})
+        self.assertEqual(['clearance-grp'],
+                         self.ccadmin_driver.group.group_member_queries)
+
+    def test_list_users_in_group_fails_closed_when_clearance_group_missing(self):  # noqa: E501
+        del self.groups['clearance-grp']
+        del self.groups['wrong-case-grp']
+        self.assertEqual([], self.ccadmin_driver.list_users_in_group(
+            'cloud-admins', driver_hints.Hints()))
+        self.assertRaises(
+            exception.GroupNotFound,
+            self.ccadmin_driver.list_users_in_group,
+            'missing-grp', driver_hints.Hints())
+
+    def test_other_domains_and_unconfigured_regions_are_unaffected(self):
+        # Other LDAP domains in the same region are never filtered.
+        monsoon_groups = self.monsoon_driver.list_groups_for_user(
+            'I999999', driver_hints.Hints())
+        self.assertEqual({'CCADMIN_CLOUD_ADMINS', 'CCADMIN_API_SUPPORT'},
+                         {group['name'] for group in monsoon_groups})
+        self.monsoon_driver.check_user_in_group('I999999', 'cloud-admins')
+        monsoon_users = self.monsoon_driver.list_users_in_group(
+            'cloud-admins', driver_hints.Hints())
+        self.assertIn('I999999', {user['id'] for user in monsoon_users})
+
+        # Unconfigured region (both options empty) leaves ccadmin untouched.
+        self.conf.set_override('restricted_domain_id', '',
+                               group='cc_clearance')
+        self.conf.set_override('clearance_group', '', group='cc_clearance')
+        unfiltered = self.ccadmin_driver.list_groups_for_user(
+            'I999999', driver_hints.Hints())
+        self.assertEqual({'CCADMIN_CLOUD_ADMINS', 'CCADMIN_API_SUPPORT'},
+                         {group['name'] for group in unfiltered})
+
+    def test_partial_config_and_superseded_driver_fail_closed(self):
+        # Partial configuration fails closed.
+        for dom_id, grp_name in ((CCADMIN, ''), ('', CLEARANCE_GROUP)):
+            with self.subTest(dom_id=dom_id, grp_name=grp_name):
+                self.conf.set_override('restricted_domain_id', dom_id,
+                                       group='cc_clearance')
+                self.conf.set_override('clearance_group', grp_name,
+                                       group='cc_clearance')
+                with mock.patch.object(cc_ldap, 'LOG') as mock_log:
+                    self.assertEqual(
+                        [],
+                        self.ccadmin_driver.list_groups_for_user(
+                            'I123456', driver_hints.Hints()))
+                    self.assertRaises(
+                        exception.NotFound,
+                        self.ccadmin_driver.check_user_in_group,
+                        'I123456', 'cloud-admins')
+                    self.assertEqual(
+                        [],
+                        self.ccadmin_driver.list_users_in_group(
+                            'cloud-admins', driver_hints.Hints()))
+                self.assertTrue(mock_log.error.called)
+
+        # Restore valid config and verify hot-reload safety:
+        # 1) Already-used ccadmin driver stays restricted after reload.
+        self.conf.set_override('restricted_domain_id', CCADMIN,
+                               group='cc_clearance')
+        self.conf.set_override('clearance_group', CLEARANCE_GROUP,
+                               group='cc_clearance')
+        self.assertEqual([], self.ccadmin_driver.list_groups_for_user(
+            'I999999', driver_hints.Hints()))
+        replacement = _make_driver(self.users, self.groups, self.members)
+        self.domain_configs[CCADMIN] = {'driver': replacement}
+        self.assertEqual([], self.ccadmin_driver.list_groups_for_user(
+            'I999999', driver_hints.Hints()))
+
+        # 2) Never-called orphaned driver fails closed when not in
+        # domain_configs.
+        orphaned = _make_driver(self.users, self.groups, self.members)
+        with mock.patch.object(cc_ldap, 'LOG') as mock_log:
+            self.assertEqual([], orphaned.list_groups_for_user(
+                'I123456', driver_hints.Hints()))
+        self.assertTrue(mock_log.error.called)
+
+    def test_group_members_are_ids_mode_enforces_clearance(self):
+        id_members = {
+            'clearance-grp': {'I123456'},
+            'cloud-admins': {'I123456', 'I999999'},
+        }
+        id_driver = _make_driver(self.users, self.groups, id_members,
+                                 members_are_ids=True)
+        self.domain_configs[CCADMIN] = {'driver': id_driver}
+
+        self.assertEqual([], id_driver.list_groups_for_user(
+            'I999999', driver_hints.Hints()))
+        self.assertEqual(
+            {CLEARANCE_GROUP, 'CCADMIN_CLOUD_ADMINS'},
+            {g['name'] for g in id_driver.list_groups_for_user(
+                'I123456', driver_hints.Hints())})
+        users = id_driver.list_users_in_group(
+            'cloud-admins', driver_hints.Hints())
+        self.assertEqual({'I123456'}, {u['id'] for u in users})
+
+    def test_clearance_check_works_through_cc_ldap_driver(self):
+        # Wire cc_clearance:recipient directly to cc_ldap to verify both
+        # layers together for cleared, uncleared, and group recipients.
+        def _with_domain(ref):
+            copy = ref.copy()
+            copy['domain_id'] = CCADMIN
+            return copy
+
+        identity_api = SimpleNamespace(
+            domain_configs=self.domain_configs,
+            get_user=lambda uid: _with_domain(
+                self.ccadmin_driver.get_user(uid)),
+            get_group=lambda gid: _with_domain(
+                self.ccadmin_driver.get_group(gid)),
+            list_groups_for_user=lambda uid, hints=None: [
+                _with_domain(g)
+                for g in self.ccadmin_driver.list_groups_for_user(uid, hints)
+            ],
+        )
+        check = clearance.ClearanceCheck('cc_clearance', 'recipient')
+        with mock.patch.object(clearance, 'CONF', self.conf), \
+                mock.patch.object(
+                    clearance, 'PROVIDERS',
+                    SimpleNamespace(identity_api=identity_api)):
+            # Uncleared global admin in CCADMIN_CLOUD_ADMINS is denied.
+            self.assertFalse(check(
+                {'target.user.id': 'I999999',
+                 'target.user.domain_id': CCADMIN},
+                {}, None))
+            # Cleared admin is allowed.
+            self.assertTrue(check(
+                {'target.user.id': 'I123456',
+                 'target.user.domain_id': CCADMIN},
+                {}, None))
+            # Operational group itself passes because cc_ldap blocks uncleared
+            # users from inheriting it.
+            self.assertTrue(check(
+                {'target.group.id': 'cloud-admins',
+                 'target.group.domain_id': CCADMIN},
+                {}, None))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -22,6 +22,8 @@ import ldap
 from oslo_config import cfg
 from oslo_log import log
 
+from keystone.common import driver_hints
+from keystone.common import provider_api
 from keystone import exception
 from keystone.identity.backends import ldap as ldap_backend
 from keystone.identity.backends import base
@@ -30,8 +32,11 @@ from keystone.identity.backends.ldap import core as core_ldap
 from keystone.identity.backends.ldap import models
 from keystone.i18n import _
 
+from cc.keystone import clearance
+
 CONF = cfg.CONF
 LOG = log.getLogger(__name__)
+PROVIDERS = provider_api.ProviderAPIs
 
 STATUS_ACTIVE = u'active'
 STATUS_INACTIVE = u'inactive'
@@ -59,6 +64,166 @@ class Identity(ldap_backend.Identity):
         super(Identity, self).__init__(self.conf)
         self.user = UserApi(self.conf)
         self.group = GroupApi(self.conf)
+        self._driver_domain_id = None
+
+    def _resolve_domain_id(self):
+        domain_id = getattr(self, '_driver_domain_id', None)
+        if domain_id is not None:
+            return domain_id
+
+        identity_api = getattr(PROVIDERS, 'identity_api', None)
+        domain_configs = getattr(identity_api, 'domain_configs', None)
+        if not isinstance(domain_configs, dict):
+            return None
+
+        for candidate_id, entry in domain_configs.items():
+            if isinstance(entry, dict) and entry.get('driver') is self:
+                self._driver_domain_id = candidate_id
+                return candidate_id
+        return None
+
+    def _clearance_state(self):
+        clearance.register_opts(CONF)
+        restricted_domain_id = (
+            CONF.cc_clearance.restricted_domain_id or ''
+        ).strip()
+        clearance_group = (
+            CONF.cc_clearance.clearance_group or ''
+        ).strip()
+
+        if not restricted_domain_id and not clearance_group:
+            return False, None
+
+        if not restricted_domain_id:
+            LOG.error(
+                'Missing [cc_clearance] restricted_domain_id in cc_ldap; '
+                'hiding group memberships.'
+            )
+            return True, None
+
+        driver_domain_id = self._resolve_domain_id()
+        if driver_domain_id is None:
+            LOG.error(
+                'Could not resolve domain ID for cc_ldap driver while '
+                '[cc_clearance] is enabled; hiding group memberships.'
+            )
+            return True, None
+        if driver_domain_id != restricted_domain_id:
+            return False, None
+
+        if not clearance_group:
+            LOG.error(
+                'Missing [cc_clearance] clearance_group in cc_ldap; '
+                'hiding group memberships.'
+            )
+            return True, None
+
+        return True, clearance_group
+
+    def _user_dn_for_membership(self, user_ref):
+        if self.conf.ldap.group_members_are_ids:
+            return user_ref['id']
+        return user_ref['dn']
+
+    def _user_is_cleared(self, user_ref, clearance_group):
+        if clearance.is_technical_user(user_ref.get('name')):
+            return True
+        hints = driver_hints.Hints()
+        hints.add_filter('name', clearance_group, case_sensitive=False)
+        user_dn = self._user_dn_for_membership(user_ref)
+        groups = self.group.list_user_groups_filtered(user_dn, hints)
+        return any(group.get('name') == clearance_group for group in groups)
+
+    def list_groups_for_user(self, user_id, hints):
+        enforced, clearance_group = self._clearance_state()
+        if not enforced:
+            return super(Identity, self).list_groups_for_user(user_id, hints)
+
+        user_ref = self._get_user(user_id)
+        if not clearance_group:
+            return []
+
+        if clearance.is_technical_user(user_ref.get('name')):
+            return super(Identity, self).list_groups_for_user(user_id, hints)
+
+        user_dn = self._user_dn_for_membership(user_ref)
+        has_filters = bool(hints and hints.filters)
+        if not has_filters:
+            # Check clearance in the returned groups without an extra query.
+            groups = self.group.list_user_groups_filtered(user_dn, hints)
+            if any(group.get('name') == clearance_group for group in groups):
+                return groups
+            return []
+
+        name_filter = hints.get_exact_filter_by_name('name')
+        if name_filter is not None and len(hints.filters) == 1:
+            if name_filter['value'] == clearance_group:
+                groups = self.group.list_user_groups_filtered(user_dn, hints)
+                return [
+                    group for group in groups
+                    if group.get('name') == clearance_group
+                ]
+
+        if not self._user_is_cleared(user_ref, clearance_group):
+            return []
+        return self.group.list_user_groups_filtered(user_dn, hints)
+
+    def check_user_in_group(self, user_id, group_id):
+        enforced, clearance_group = self._clearance_state()
+        if not enforced:
+            return super(Identity, self).check_user_in_group(user_id, group_id)
+
+        user_ref = self._get_user(user_id)
+        self.group.get(group_id)
+        cleared = bool(clearance_group) and self._user_is_cleared(
+            user_ref, clearance_group)
+        if not cleared:
+            raise exception.NotFound(
+                _("User '%(user_id)s' not found in group '%(group_id)s'")
+                % {'user_id': user_id, 'group_id': group_id}
+            )
+        return super(Identity, self).check_user_in_group(user_id, group_id)
+
+    def list_users_in_group(self, group_id, hints):
+        enforced, clearance_group = self._clearance_state()
+        if not enforced:
+            return super(Identity, self).list_users_in_group(group_id, hints)
+
+        if not clearance_group:
+            self.group.get(group_id)
+            return []
+
+        try:
+            clearance_group_ref = self.group.get_filtered_by_name(
+                clearance_group)
+        except exception.GroupNotFound:
+            self.group.get(group_id)
+            return []
+
+        if clearance_group_ref.get('name') != clearance_group:
+            self.group.get(group_id)
+            return []
+
+        if group_id == clearance_group_ref['id']:
+            return super(Identity, self).list_users_in_group(group_id, hints)
+
+        group_members = self.group.list_group_users(group_id)
+        cleared_members = set(
+            self._transform_group_member_ids(
+                self.group.list_group_users(clearance_group_ref['id'])
+            )
+        )
+        users = []
+        for user_id in self._transform_group_member_ids(group_members):
+            try:
+                user = self.user.get_filtered(user_id)
+            except exception.UserNotFound:
+                continue
+            if user_id in cleared_members:
+                users.append(user)
+            elif clearance.is_technical_user(user.get('name')):
+                users.append(user)
+        return users
 
     def change_password(self, user_id, new_password):
         self.update_user(user_id, {'password': new_password})
