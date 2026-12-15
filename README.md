@@ -90,10 +90,12 @@ options of the LDAP driver](http://docs.openstack.org/developer/keystone/configu
 This package combines two parts configured by `[cc_clearance]` in
 `keystone.conf`, together with admin-domain rules in `policy.yaml`:
 
-1. `cc_ldap` hides all AD group memberships in the restricted domain (`ccadmin`)
-   from human users who do not belong to the configured clearance group.
+1. `cc_ldap` hides AD group memberships in the restricted domain (`ccadmin`)
+   from uncleared users, except for groups explicitly listed in
+   `uncleared_group_allowlist`.
 2. `cc_clearance:recipient` checks role grants in `policy.yaml` so uncleared
-   `ccadmin` users only receive roles from a short policy allowlist.
+   `ccadmin` users and groups in `uncleared_group_allowlist` only receive roles
+   from a short policy allowlist.
 
 #### Configure clearance
 
@@ -103,15 +105,22 @@ Add a `[cc_clearance]` section to `keystone.conf` and restart Keystone:
 [cc_clearance]
 restricted_domain_id = <ccadmin-domain-id>
 clearance_group = SCI_OPENSTACK_EU-DE-1_CCADMIN-DOMAIN_USER
+# Optional comma-separated list of AD groups uncleared users may keep:
+uncleared_group_allowlist =
 ```
 
 - `restricted_domain_id` is the immutable domain ID of `ccadmin` in the region.
 - `clearance_group` is the AD group name that grants clearance in that domain.
+- `uncleared_group_allowlist` is an optional comma-separated list of exact AD
+  group names in `restricted_domain_id` that uncleared users may keep in
+  `cc_ldap`. Defaults to empty.
 
-In regions where both settings are empty, `cc_ldap` leaves group membership
-unchanged. If only one setting is set, or if `cc_clearance:recipient` is enabled
-without both settings, both `cc_ldap` and `cc_clearance:recipient` log an error
-and fail closed.
+In regions where `[cc_clearance]` is not configured (all three settings empty),
+`cc_ldap` leaves group membership completely unchanged. If the configuration is
+partial, if `clearance_group` also appears in `uncleared_group_allowlist`, or
+if `cc_clearance:recipient` is enabled without `restricted_domain_id` and
+`clearance_group`, both `cc_ldap` and `cc_clearance:recipient` log an error and
+fail closed.
 
 #### Gate ccadmin AD groups in cc_ldap
 
@@ -120,18 +129,23 @@ Global operational AD groups such as `CCADMIN_CLOUD_ADMINS` and
 cleared for a restricted region like `eu-de-1`. When `[cc_clearance]` is set:
 
 - In `ccadmin`, `cc_ldap` (`list_groups_for_user`, `check_user_in_group`, and
-  `list_users_in_group`) exposes AD group memberships only to users who belong
+  `list_users_in_group`) exposes all AD group memberships to users who belong
   to `clearance_group` and to `TCC_*` technical users.
 - Uncleared users in `ccadmin` (including global admins in
-  `CCADMIN_CLOUD_ADMINS` and non-`TCC_` technical users such as `TM3_*`) appear
-  in zero `ccadmin` groups in Keystone and inherit zero group roles.
+  `CCADMIN_CLOUD_ADMINS` and non-`TCC_` technical users such as `TM3_*`) see
+  only the exact AD groups listed in `uncleared_group_allowlist` (or zero
+  `ccadmin` groups when `uncleared_group_allowlist` is empty). They never
+  inherit roles from operational groups such as `CCADMIN_CLOUD_ADMINS` or
+  `CCADMIN_*_SUPPORT`.
 - Cleared admins keep all existing `CCADMIN_CLOUD_ADMINS` and
   `CCADMIN_*_SUPPORT` roles with no CAM changes. If a user later loses
-  `clearance_group` membership in AD, they automatically lose group-based roles
-  once caches expire.
-- Other LDAP domains in the same region are unaffected.
+  `clearance_group` membership in AD, they automatically lose non-allowlisted
+  group roles once caches expire while keeping any groups in
+  `uncleared_group_allowlist`.
+- Other LDAP domains in the same region and regions without `[cc_clearance]`
+  are unaffected.
 
-#### Limit direct role grants for uncleared ccadmin users
+#### Limit role grants for uncleared ccadmin recipients
 
 `cc_clearance:recipient` checks who is getting a role:
 
@@ -141,11 +155,13 @@ cleared for a restricted region like `eu-de-1`. When `[cc_clearance]` is set:
   pass without an AD clearance check. Other technical-user prefixes (such as
   `TM3_`) still need AD clearance.
 - Other users in the restricted domain can receive only the roles listed in
-  policy, and only as direct user grants (because `cc_ldap` hides all AD group
-  memberships from uncleared users).
-- Existing groups in the restricted domain (including operational groups such
-  as `CCADMIN_CLOUD_ADMINS` and `CCADMIN_*_SUPPORT`) pass because `cc_ldap`
-  prevents uncleared users from ever inheriting roles from them.
+  policy (directly, or through a group in `uncleared_group_allowlist`).
+- Groups in `uncleared_group_allowlist` fail `cc_clearance:recipient` and can
+  receive only the narrow roles listed in policy, because uncleared users can
+  inherit roles from them through `cc_ldap`.
+- Other existing groups in the restricted domain (including operational groups
+  such as `CCADMIN_CLOUD_ADMINS` and `CCADMIN_*_SUPPORT`) pass because
+  `cc_ldap` prevents uncleared users from ever inheriting roles from them.
 - Users and groups outside the restricted domain pass `cc_clearance:recipient`.
   They must still pass the admin-domain boundary rules below.
 
@@ -155,8 +171,8 @@ If recipient details are missing or ambiguous, or if a directory lookup fails,
 the check returns `false`.
 
 The clearance check follows the recipient's domain. A role given to a `ccadmin`
-user is checked even if the target project is in another domain. The caller
-must still have permission to grant the role.
+user or group is checked even if the target project is in another domain. The
+caller must still have permission to grant the role.
 
 #### Keep admin access in admin domains via policy.yaml
 
@@ -190,10 +206,11 @@ Matching `target.project.id` as well as `target.project.domain_id` catches
 requests that pass an admin domain ID as `project_id` (where Keystone returns a
 domain row with `is_domain=True` and `domain_id=None`).
 
-Choose the global roles that uncleared `ccadmin` users may receive on ordinary
-projects. Require `None:%(target.role.domain_id)s` so domain-specific roles
-with the same name do not match, and block narrow roles on `blocklist_projects`
-(`cloud_admin`), `Default`, and domain-level `ccadmin` targets:
+Choose the global roles that uncleared `ccadmin` users and groups in
+`uncleared_group_allowlist` may receive on ordinary projects. Require
+`None:%(target.role.domain_id)s` so domain-specific roles with the same name do
+not match, and block narrow roles on `blocklist_projects` (`cloud_admin`),
+`Default`, and domain-level `ccadmin` targets:
 
 ```yaml
 ccadmin_narrow_role_names: >-

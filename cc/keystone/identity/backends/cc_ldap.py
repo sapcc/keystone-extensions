@@ -83,23 +83,18 @@ class Identity(ldap_backend.Identity):
         return None
 
     def _clearance_state(self):
-        clearance.register_opts(CONF)
-        restricted_domain_id = (
-            CONF.cc_clearance.restricted_domain_id or ''
-        ).strip()
-        clearance_group = (
-            CONF.cc_clearance.clearance_group or ''
-        ).strip()
-
-        if not restricted_domain_id and not clearance_group:
-            return False, None
+        restricted_domain_id, clearance_group, allowlist = (
+            clearance.read_config(CONF)
+        )
+        if not restricted_domain_id and not clearance_group and not allowlist:
+            return False, None, frozenset()
 
         if not restricted_domain_id:
             LOG.error(
                 'Missing [cc_clearance] restricted_domain_id in cc_ldap; '
                 'hiding group memberships.'
             )
-            return True, None
+            return True, None, frozenset()
 
         driver_domain_id = self._resolve_domain_id()
         if driver_domain_id is None:
@@ -107,18 +102,27 @@ class Identity(ldap_backend.Identity):
                 'Could not resolve domain ID for cc_ldap driver while '
                 '[cc_clearance] is enabled; hiding group memberships.'
             )
-            return True, None
+            return True, None, frozenset()
         if driver_domain_id != restricted_domain_id:
-            return False, None
+            return False, None, frozenset()
 
         if not clearance_group:
             LOG.error(
                 'Missing [cc_clearance] clearance_group in cc_ldap; '
                 'hiding group memberships.'
             )
-            return True, None
+            return True, None, frozenset()
 
-        return True, clearance_group
+        if clearance.allowlist_conflicts_with_clearance_group(
+                clearance_group, allowlist):
+            LOG.error(
+                'Invalid [cc_clearance] configuration in cc_ldap: '
+                'clearance_group must not appear in '
+                'uncleared_group_allowlist; hiding group memberships.'
+            )
+            return True, None, frozenset()
+
+        return True, clearance_group, allowlist
 
     def _user_dn_for_membership(self, user_ref):
         if self.conf.ldap.group_members_are_ids:
@@ -135,7 +139,7 @@ class Identity(ldap_backend.Identity):
         return any(group.get('name') == clearance_group for group in groups)
 
     def list_groups_for_user(self, user_id, hints):
-        enforced, clearance_group = self._clearance_state()
+        enforced, clearance_group, allowlist = self._clearance_state()
         if not enforced:
             return super(Identity, self).list_groups_for_user(user_id, hints)
 
@@ -153,7 +157,12 @@ class Identity(ldap_backend.Identity):
             groups = self.group.list_user_groups_filtered(user_dn, hints)
             if any(group.get('name') == clearance_group for group in groups):
                 return groups
-            return []
+            if not allowlist:
+                return []
+            return [
+                group for group in groups
+                if group.get('name') in allowlist
+            ]
 
         name_filter = hints.get_exact_filter_by_name('name')
         if name_filter is not None and len(hints.filters) == 1:
@@ -164,20 +173,31 @@ class Identity(ldap_backend.Identity):
                     if group.get('name') == clearance_group
                 ]
 
-        if not self._user_is_cleared(user_ref, clearance_group):
+        if self._user_is_cleared(user_ref, clearance_group):
+            return self.group.list_user_groups_filtered(user_dn, hints)
+        if not allowlist:
             return []
-        return self.group.list_user_groups_filtered(user_dn, hints)
+        groups = self.group.list_user_groups_filtered(user_dn, hints)
+        return [
+            group for group in groups
+            if group.get('name') in allowlist
+        ]
 
     def check_user_in_group(self, user_id, group_id):
-        enforced, clearance_group = self._clearance_state()
+        enforced, clearance_group, allowlist = self._clearance_state()
         if not enforced:
             return super(Identity, self).check_user_in_group(user_id, group_id)
 
         user_ref = self._get_user(user_id)
-        self.group.get(group_id)
-        cleared = bool(clearance_group) and self._user_is_cleared(
-            user_ref, clearance_group)
-        if not cleared:
+        group_ref = self.group.get(group_id)
+        if not clearance_group:
+            raise exception.NotFound(
+                _("User '%(user_id)s' not found in group '%(group_id)s'")
+                % {'user_id': user_id, 'group_id': group_id}
+            )
+        if group_ref.get('name') in allowlist:
+            return super(Identity, self).check_user_in_group(user_id, group_id)
+        if not self._user_is_cleared(user_ref, clearance_group):
             raise exception.NotFound(
                 _("User '%(user_id)s' not found in group '%(group_id)s'")
                 % {'user_id': user_id, 'group_id': group_id}
@@ -185,23 +205,24 @@ class Identity(ldap_backend.Identity):
         return super(Identity, self).check_user_in_group(user_id, group_id)
 
     def list_users_in_group(self, group_id, hints):
-        enforced, clearance_group = self._clearance_state()
+        enforced, clearance_group, allowlist = self._clearance_state()
         if not enforced:
             return super(Identity, self).list_users_in_group(group_id, hints)
 
+        group_ref = self.group.get(group_id)
         if not clearance_group:
-            self.group.get(group_id)
             return []
+
+        if group_ref.get('name') in allowlist:
+            return super(Identity, self).list_users_in_group(group_id, hints)
 
         try:
             clearance_group_ref = self.group.get_filtered_by_name(
                 clearance_group)
         except exception.GroupNotFound:
-            self.group.get(group_id)
             return []
 
         if clearance_group_ref.get('name') != clearance_group:
-            self.group.get(group_id)
             return []
 
         if group_id == clearance_group_ref['id']:

@@ -184,6 +184,7 @@ class ClearanceGrantTests(unittest.TestCase):
             'cloud-admins-group': (CCADMIN, 'CCADMIN_CLOUD_ADMINS'),
             'api-support-group': (CCADMIN, 'CCADMIN_API_SUPPORT'),
             'domain-admins-group': (CCADMIN, 'CCADMIN_DOMAIN_ADMINS'),
+            'registry-users-group': (CCADMIN, 'CCADMIN_REGISTRY_USERS'),
             'other-cleared-group': (CCADMIN, 'other-cleared-group'),
             'other-mixed-group': (CCADMIN, 'other-mixed-group'),
             'other-empty-group': (CCADMIN, 'other-empty-group'),
@@ -208,6 +209,7 @@ class ClearanceGrantTests(unittest.TestCase):
             'cloud-admins-group': {'cleared-user'},
             'api-support-group': {'cleared-user'},
             'domain-admins-group': {'cleared-user'},
+            'registry-users-group': {'cleared-user', 'uncleared-user'},
             'other-cleared-group': {'cleared-user'},
             'other-mixed-group': {'cleared-user', 'uncleared-user'},
             'other-empty-group': set(),
@@ -431,6 +433,61 @@ class ClearanceGrantTests(unittest.TestCase):
                     group, domain=CCADMIN, project_id=CLOUD_ADMIN_PROJECT))
             with self.subTest(group=group, scope='system'):
                 self.assertTrue(self.allowed(group, scope='system'))
+
+    def test_uncleared_allowlisted_groups_are_limited_to_narrow_roles(self):
+        # Groups in uncleared_group_allowlist are visible to uncleared users
+        # in cc_ldap, so they must not receive roles outside narrow policy
+        # rules.
+        self.conf.set_override(
+            'uncleared_group_allowlist', ['CCADMIN_REGISTRY_USERS'],
+            group='cc_clearance')
+        self.addCleanup(self.conf.clear_override, 'uncleared_group_allowlist',
+                        group='cc_clearance')
+
+        # Allowed narrow global roles on ordinary projects.
+        for domain in (CCADMIN, TENANT_ONE):
+            for role in ('registry_viewer', 'objectstore_viewer'):
+                with self.subTest(allowed=True, domain=domain, role=role):
+                    self.assertTrue(self.allowed(
+                        'registry-users-group', domain=domain, role=role))
+
+        # Blocked from powerful roles everywhere and narrow roles on
+        # restricted scopes.
+        for scope in ('project', 'domain'):
+            for domain in (DEFAULT, CCADMIN, TENANT_ONE):
+                with self.subTest(scope=scope, domain=domain):
+                    self.assertFalse(self.allowed(
+                        'registry-users-group', scope=scope, domain=domain))
+        self.assertFalse(self.allowed('registry-users-group', scope='system'))
+        self.assertFalse(self.allowed(
+            'registry-users-group', scope='system', role='registry_viewer'))
+        self.assertFalse(self.allowed(
+            'registry-users-group', domain=CCADMIN,
+            project_id=CLOUD_ADMIN_PROJECT, role='registry_viewer'))
+        self.assertFalse(self.allowed(
+            'registry-users-group', domain=DEFAULT, role='registry_viewer'))
+        self.assertFalse(self.allowed(
+            'registry-users-group', scope='domain', domain=CCADMIN,
+            role='registry_viewer'))
+        self.assertFalse(self.allowed(
+            'registry-users-group', domain=CCADMIN, role='registry_viewer',
+            role_domain_id=CCADMIN))
+
+        # Non-allowlisted ccadmin operational groups still pass.
+        self.assertTrue(self.allowed('cloud-admins-group'))
+
+    def test_clearance_group_in_uncleared_allowlist_fails_closed(self):
+        self.addCleanup(self.conf.clear_override, 'uncleared_group_allowlist',
+                        group='cc_clearance')
+        for bad_entry in (CLEARANCE_GROUP_NAME, CLEARANCE_GROUP_NAME.lower()):
+            with self.subTest(bad_entry=bad_entry):
+                self.conf.set_override(
+                    'uncleared_group_allowlist', [bad_entry],
+                    group='cc_clearance')
+                with mock.patch.object(clearance, 'LOG') as mock_log:
+                    self.assertFalse(self.allowed('cleared-user'))
+                    self.assertFalse(self.allowed('cloud-admins-group'))
+                self.assertTrue(mock_log.error.called)
 
     def test_group_with_mismatched_directory_domain_is_denied(self):
         target = self.target('tenant-one-group', domain=CCADMIN)
@@ -707,7 +764,9 @@ class ClearanceGrantTests(unittest.TestCase):
             conf_file.write(
                 '[cc_clearance]\n'
                 'restricted_domain_id = %s\n'
-                'clearance_group = %s\n' % (TENANT_ONE, CLEARANCE_GROUP_NAME))
+                'clearance_group = %s\n'
+                'uncleared_group_allowlist = tenant-one-group, extra-group\n'
+                % (TENANT_ONE, CLEARANCE_GROUP_NAME))
             conf_file.flush()
 
             parsed_conf = cfg.ConfigOpts()
@@ -720,6 +779,11 @@ class ClearanceGrantTests(unittest.TestCase):
                 # CLEARANCE_GROUP_NAME in TENANT_ONE.
                 self.assertTrue(self.authorize(
                     self.target('tenant-one-user', domain=TENANT_ONE),
+                    enforcer=enforcer))
+                # tenant-one-group is in uncleared_group_allowlist, so it must
+                # not pass cc_clearance:recipient for unrestricted roles.
+                self.assertFalse(self.authorize(
+                    self.target('tenant-one-group', domain=TENANT_ONE),
                     enforcer=enforcer))
                 # uncleared-user is in CCADMIN, which is no longer restricted
                 # under this alternate config.

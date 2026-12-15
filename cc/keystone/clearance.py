@@ -41,6 +41,42 @@ def is_technical_user(user_name):
         TECHNICAL_USER_REGEX.match(user_name))
 
 
+def _normalize_group_list(raw_groups):
+    groups = set()
+    for item in raw_groups or ():
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if cleaned:
+            groups.add(cleaned)
+    return frozenset(groups)
+
+
+def read_config(conf=None):
+    """Read and normalize [cc_clearance] settings from Keystone config."""
+    if conf is None:
+        conf = CONF
+    register_opts(conf)
+    restricted_domain_id = (
+        conf.cc_clearance.restricted_domain_id or ''
+    ).strip()
+    clearance_group = (
+        conf.cc_clearance.clearance_group or ''
+    ).strip()
+    allowlist = _normalize_group_list(
+        conf.cc_clearance.uncleared_group_allowlist
+    )
+    return restricted_domain_id, clearance_group, allowlist
+
+
+def allowlist_conflicts_with_clearance_group(clearance_group, allowlist):
+    """Return True when clearance_group appears in the uncleared allowlist."""
+    if not clearance_group or not allowlist:
+        return False
+    target = clearance_group.lower()
+    return any(group.lower() == target for group in allowlist)
+
+
 def register_opts(conf=None):
     """Register [cc_clearance] options on a Keystone config object."""
     if conf is None:
@@ -61,6 +97,13 @@ def register_opts(conf=None):
             default='',
             help='AD group name that grants clearance in the restricted '
                  'domain.',
+        ),
+        cfg.ListOpt(
+            'uncleared_group_allowlist',
+            default=[],
+            help='AD group names in the restricted domain that uncleared '
+                 'users may keep in cc_ldap. Groups on this list cannot '
+                 'receive roles outside the policy allowlist.',
         ),
     ]
     conf.register_group(group)
@@ -96,19 +139,23 @@ class ClearanceCheck(policy.Check):
             return False
 
     def _config(self):
-        restricted_domain_id = (
-            CONF.cc_clearance.restricted_domain_id or ''
-        ).strip()
-        clearance_group = (
-            CONF.cc_clearance.clearance_group or ''
-        ).strip()
+        restricted_domain_id, clearance_group, allowlist = read_config(CONF)
         if not restricted_domain_id or not clearance_group:
             LOG.error(
                 'Missing [cc_clearance] configuration for cc_clearance:%s',
                 self.match,
             )
-            return None, None
-        return restricted_domain_id, clearance_group
+            return None, None, frozenset()
+        if allowlist_conflicts_with_clearance_group(
+                clearance_group, allowlist):
+            LOG.error(
+                'Invalid [cc_clearance] configuration for cc_clearance:%s: '
+                'clearance_group must not appear in '
+                'uncleared_group_allowlist',
+                self.match,
+            )
+            return None, None, frozenset()
+        return restricted_domain_id, clearance_group, allowlist
 
     def _recipient(self, target):
         # Keystone grant APIs supply one user or one group in the target.
@@ -131,7 +178,7 @@ class ClearanceCheck(policy.Check):
         return isinstance(value, str) and bool(value.strip())
 
     def _unrestricted_recipient(self, target):
-        restricted_domain_id, clearance_group = self._config()
+        restricted_domain_id, clearance_group, allowlist = self._config()
         if not restricted_domain_id:
             return False
 
@@ -158,7 +205,14 @@ class ClearanceCheck(policy.Check):
                     return True
             return False
 
-        # cc_ldap hides ccadmin group membership from uncleared users, so any
-        # existing ccadmin group can receive roles safely through the API.
+        # Groups in uncleared_group_allowlist stay visible to uncleared users
+        # in cc_ldap, so they stay limited to narrow policy roles. Other
+        # ccadmin groups are hidden from uncleared users and can receive any
+        # role safely through the API.
         group = identity.get_group(recipient_id)
-        return group.get('domain_id') == restricted_domain_id
+        if group.get('domain_id') != restricted_domain_id:
+            return False
+        group_name = group.get('name')
+        if not self._non_empty_str(group_name):
+            return False
+        return group_name not in allowlist

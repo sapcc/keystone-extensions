@@ -150,6 +150,12 @@ class TestCcLdapClearance(unittest.TestCase):
                              'name': 'CCADMIN_CLOUD_ADMINS'},
             'api-support': {'id': 'api-support',
                             'name': 'CCADMIN_API_SUPPORT'},
+            'registry-users': {'id': 'registry-users',
+                               'name': 'CCADMIN_REGISTRY_USERS'},
+            'wrong-case-registry': {'id': 'wrong-case-registry',
+                                    'name': 'ccadmin_registry_users'},
+            'objectstore-users': {'id': 'objectstore-users',
+                                  'name': 'CCADMIN_OBJECTSTORE_USERS'},
         }
         self.members = {
             'clearance-grp': {'CN=I123456,OU=Identities'},
@@ -164,6 +170,17 @@ class TestCcLdapClearance(unittest.TestCase):
             'api-support': {
                 'CN=I123456,OU=Identities',
                 'CN=I999999,OU=Identities',
+            },
+            'registry-users': {
+                'CN=I123456,OU=Identities',
+                'CN=I999999,OU=Identities',
+                'CN=TM3_I550476_04,OU=Identities',
+            },
+            'wrong-case-registry': {
+                'CN=I999999,OU=Identities',
+            },
+            'objectstore-users': {
+                'CN=I123456,OU=Identities',
             },
         }
         self.ccadmin_driver = _make_driver(
@@ -217,7 +234,8 @@ class TestCcLdapClearance(unittest.TestCase):
             'I123456', driver_hints.Hints())
         names = {group['name'] for group in groups}
         self.assertEqual(
-            {CLEARANCE_GROUP, 'CCADMIN_CLOUD_ADMINS', 'CCADMIN_API_SUPPORT'},
+            {CLEARANCE_GROUP, 'CCADMIN_CLOUD_ADMINS', 'CCADMIN_API_SUPPORT',
+             'CCADMIN_REGISTRY_USERS', 'CCADMIN_OBJECTSTORE_USERS'},
             names)
         # No extra LDAP query needed when checking unfiltered groups.
         self.assertEqual(1, len(self.ccadmin_driver.group.user_group_queries))
@@ -308,24 +326,42 @@ class TestCcLdapClearance(unittest.TestCase):
             'missing-grp', driver_hints.Hints())
 
     def test_other_domains_and_unconfigured_regions_are_unaffected(self):
-        # Other LDAP domains in the same region are never filtered.
+        # Other LDAP domains in the same region are never filtered, even when
+        # uncleared_group_allowlist is configured.
+        self.conf.set_override(
+            'uncleared_group_allowlist', ['CCADMIN_REGISTRY_USERS'],
+            group='cc_clearance')
+        self.addCleanup(self.conf.clear_override, 'uncleared_group_allowlist',
+                        group='cc_clearance')
+        expected_i999999 = {
+            'CCADMIN_CLOUD_ADMINS', 'CCADMIN_API_SUPPORT',
+            'CCADMIN_REGISTRY_USERS', 'ccadmin_registry_users',
+        }
         monsoon_groups = self.monsoon_driver.list_groups_for_user(
             'I999999', driver_hints.Hints())
-        self.assertEqual({'CCADMIN_CLOUD_ADMINS', 'CCADMIN_API_SUPPORT'},
+        self.assertEqual(expected_i999999,
                          {group['name'] for group in monsoon_groups})
         self.monsoon_driver.check_user_in_group('I999999', 'cloud-admins')
         monsoon_users = self.monsoon_driver.list_users_in_group(
             'cloud-admins', driver_hints.Hints())
         self.assertIn('I999999', {user['id'] for user in monsoon_users})
 
-        # Unconfigured region (both options empty) leaves ccadmin untouched.
-        self.conf.set_override('restricted_domain_id', '',
-                               group='cc_clearance')
-        self.conf.set_override('clearance_group', '', group='cc_clearance')
-        unfiltered = self.ccadmin_driver.list_groups_for_user(
-            'I999999', driver_hints.Hints())
-        self.assertEqual({'CCADMIN_CLOUD_ADMINS', 'CCADMIN_API_SUPPORT'},
-                         {group['name'] for group in unfiltered})
+        # Unconfigured region (no [cc_clearance] section at all) leaves every
+        # cc_ldap group operation completely untouched, without needing
+        # domain_configs lookup.
+        empty_conf = cfg.ConfigOpts()
+        empty_conf([], default_config_files=[])
+        unregistered_driver = _make_driver(
+            self.users, self.groups, self.members)
+        with mock.patch.object(cc_ldap, 'CONF', empty_conf):
+            unfiltered = unregistered_driver.list_groups_for_user(
+                'I999999', driver_hints.Hints())
+            self.assertEqual(expected_i999999,
+                             {group['name'] for group in unfiltered})
+            unregistered_driver.check_user_in_group('I999999', 'cloud-admins')
+            all_admins = unregistered_driver.list_users_in_group(
+                'cloud-admins', driver_hints.Hints())
+            self.assertIn('I999999', {user['id'] for user in all_admins})
 
     def test_partial_config_and_superseded_driver_fail_closed(self):
         # Partial configuration fails closed.
@@ -390,9 +426,149 @@ class TestCcLdapClearance(unittest.TestCase):
             'cloud-admins', driver_hints.Hints())
         self.assertEqual({'I123456'}, {u['id'] for u in users})
 
+    def test_uncleared_group_allowlist_exposes_only_allowlisted_groups(self):
+        self.conf.set_override(
+            'uncleared_group_allowlist',
+            ['CCADMIN_REGISTRY_USERS', 'CCADMIN_OBJECTSTORE_USERS'],
+            group='cc_clearance')
+        self.addCleanup(self.conf.clear_override, 'uncleared_group_allowlist',
+                        group='cc_clearance')
+
+        # Uncleared global admin keeps only exact-matched allowlisted groups
+        # they belong to; operational and wrong-case groups stay hidden.
+        groups = self.ccadmin_driver.list_groups_for_user(
+            'I999999', driver_hints.Hints())
+        self.assertEqual(['CCADMIN_REGISTRY_USERS'],
+                         [group['name'] for group in groups])
+        self.assertEqual(1, len(self.ccadmin_driver.group.user_group_queries))
+
+        # Non-TCC technical user also sees only allowlisted groups.
+        tm3_groups = self.ccadmin_driver.list_groups_for_user(
+            'TM3_I550476_04', driver_hints.Hints())
+        self.assertEqual(['CCADMIN_REGISTRY_USERS'],
+                         [group['name'] for group in tm3_groups])
+
+        # Filtered lookup allows allowlisted group and still blocks others.
+        allow_hints = driver_hints.Hints()
+        allow_hints.add_filter(
+            'name', 'CCADMIN_REGISTRY_USERS', case_sensitive=False)
+        self.assertEqual(
+            ['CCADMIN_REGISTRY_USERS'],
+            [g['name'] for g in self.ccadmin_driver.list_groups_for_user(
+                'I999999', allow_hints)])
+
+        block_hints = driver_hints.Hints()
+        block_hints.add_filter(
+            'name', 'CCADMIN_CLOUD_ADMINS', case_sensitive=False)
+        self.assertEqual(
+            [],
+            self.ccadmin_driver.list_groups_for_user('I999999', block_hints))
+
+        # check_user_in_group succeeds for allowlisted member, fails for
+        # non-member allowlisted group and for non-allowlisted admin group.
+        self.ccadmin_driver.check_user_in_group('I999999', 'registry-users')
+        self.assertRaises(
+            exception.NotFound,
+            self.ccadmin_driver.check_user_in_group,
+            'I999999', 'objectstore-users')
+        self.assertRaises(
+            exception.NotFound,
+            self.ccadmin_driver.check_user_in_group, 'I999999', 'cloud-admins')
+        self.assertRaises(
+            exception.NotFound,
+            self.ccadmin_driver.check_user_in_group,
+            'I999999', 'wrong-case-registry')
+
+        # list_users_in_group returns all members for an allowlisted group,
+        # while still hiding uncleared users from non-allowlisted groups.
+        reg_users = self.ccadmin_driver.list_users_in_group(
+            'registry-users', driver_hints.Hints())
+        self.assertEqual({'I123456', 'I999999', 'TM3_I550476_04'},
+                         {user['id'] for user in reg_users})
+        admin_users = self.ccadmin_driver.list_users_in_group(
+            'cloud-admins', driver_hints.Hints())
+        self.assertEqual({'I123456', 'TCC_BM_ANSL'},
+                         {user['id'] for user in admin_users})
+
+        # Losing clearance drops operational groups but keeps allowlisted ones.
+        self.members['clearance-grp'].remove('CN=I123456,OU=Identities')
+        remaining = self.ccadmin_driver.list_groups_for_user(
+            'I123456', driver_hints.Hints())
+        self.assertEqual(
+            {'CCADMIN_REGISTRY_USERS', 'CCADMIN_OBJECTSTORE_USERS'},
+            {group['name'] for group in remaining})
+
+    def test_invalid_uncleared_group_allowlist_config_fails_closed(self):
+        self.addCleanup(self.conf.clear_override, 'uncleared_group_allowlist',
+                        group='cc_clearance')
+
+        # Listing clearance_group (exact or different case) inside
+        # uncleared_group_allowlist fails closed in ccadmin while leaving
+        # other LDAP domains in the same region unaffected.
+        for bad_entry in (CLEARANCE_GROUP, CLEARANCE_GROUP.lower()):
+            with self.subTest(bad_entry=bad_entry):
+                self.conf.set_override(
+                    'uncleared_group_allowlist',
+                    [bad_entry, 'CCADMIN_REGISTRY_USERS'],
+                    group='cc_clearance')
+                with mock.patch.object(cc_ldap, 'LOG') as mock_log:
+                    self.assertEqual(
+                        [],
+                        self.ccadmin_driver.list_groups_for_user(
+                            'I123456', driver_hints.Hints()))
+                    self.assertRaises(
+                        exception.NotFound,
+                        self.ccadmin_driver.check_user_in_group,
+                        'I123456', 'registry-users')
+                    self.assertEqual(
+                        [],
+                        self.ccadmin_driver.list_users_in_group(
+                            'registry-users', driver_hints.Hints()))
+                self.assertTrue(mock_log.error.called)
+                self.monsoon_driver.check_user_in_group(
+                    'I999999', 'cloud-admins')
+
+        # Setting restricted_domain_id and uncleared_group_allowlist without
+        # clearance_group fails closed in ccadmin (even for allowlisted
+        # groups) while leaving other domains unaffected.
+        self.conf.set_override('clearance_group', '', group='cc_clearance')
+        self.conf.set_override(
+            'uncleared_group_allowlist', ['CCADMIN_REGISTRY_USERS'],
+            group='cc_clearance')
+        with mock.patch.object(cc_ldap, 'LOG') as mock_log:
+            self.assertEqual([], self.ccadmin_driver.list_groups_for_user(
+                'I999999', driver_hints.Hints()))
+            self.assertRaises(
+                exception.NotFound,
+                self.ccadmin_driver.check_user_in_group,
+                'I999999', 'registry-users')
+            self.assertEqual([], self.ccadmin_driver.list_users_in_group(
+                'registry-users', driver_hints.Hints()))
+        self.assertTrue(mock_log.error.called)
+        self.monsoon_driver.check_user_in_group('I999999', 'cloud-admins')
+
+        # Setting uncleared_group_allowlist without restricted_domain_id
+        # fails closed.
+        self.conf.set_override('restricted_domain_id', '',
+                               group='cc_clearance')
+        self.conf.set_override('clearance_group', '', group='cc_clearance')
+        self.conf.set_override(
+            'uncleared_group_allowlist', ['CCADMIN_REGISTRY_USERS'],
+            group='cc_clearance')
+        with mock.patch.object(cc_ldap, 'LOG') as mock_log:
+            self.assertEqual([], self.ccadmin_driver.list_groups_for_user(
+                'I999999', driver_hints.Hints()))
+        self.assertTrue(mock_log.error.called)
+
     def test_clearance_check_works_through_cc_ldap_driver(self):
         # Wire cc_clearance:recipient directly to cc_ldap to verify both
         # layers together for cleared, uncleared, and group recipients.
+        self.conf.set_override(
+            'uncleared_group_allowlist', ['CCADMIN_REGISTRY_USERS'],
+            group='cc_clearance')
+        self.addCleanup(self.conf.clear_override, 'uncleared_group_allowlist',
+                        group='cc_clearance')
+
         def _with_domain(ref):
             copy = ref.copy()
             copy['domain_id'] = CCADMIN
@@ -414,7 +590,8 @@ class TestCcLdapClearance(unittest.TestCase):
                 mock.patch.object(
                     clearance, 'PROVIDERS',
                     SimpleNamespace(identity_api=identity_api)):
-            # Uncleared global admin in CCADMIN_CLOUD_ADMINS is denied.
+            # Uncleared global admin is denied even though cc_ldap exposes
+            # their allowlisted compliance group.
             self.assertFalse(check(
                 {'target.user.id': 'I999999',
                  'target.user.domain_id': CCADMIN},
@@ -423,6 +600,12 @@ class TestCcLdapClearance(unittest.TestCase):
             self.assertTrue(check(
                 {'target.user.id': 'I123456',
                  'target.user.domain_id': CCADMIN},
+                {}, None))
+            # Allowlisted group is denied unrestricted roles because uncleared
+            # users can inherit roles from it through cc_ldap.
+            self.assertFalse(check(
+                {'target.group.id': 'registry-users',
+                 'target.group.domain_id': CCADMIN},
                 {}, None))
             # Operational group itself passes because cc_ldap blocks uncleared
             # users from inheriting it.
