@@ -37,6 +37,7 @@ class _FakeUserApi:
 
     def __init__(self, users):
         self._users = users
+        self.get_filtered_queries = []
 
     def get(self, user_id):
         if user_id not in self._users:
@@ -44,6 +45,7 @@ class _FakeUserApi:
         return self._users[user_id].copy()
 
     def get_filtered(self, user_id):
+        self.get_filtered_queries.append(user_id)
         user = self.get(user_id)
         user.pop('dn', None)
         return user
@@ -82,13 +84,24 @@ class _FakeGroupApi:
 
     def list_user_groups_filtered(self, user_key, hints):
         self.user_group_queries.append((user_key, hints))
+        effective_hints = hints if hints is not None else driver_hints.Hints()
+        satisfied = [
+            entry for entry in effective_hints.filters
+            if self._is_ldap_name_filter(entry)
+        ]
         matched = []
         for group_id, member_keys in self.members.items():
             if user_key not in member_keys:
                 continue
             group = self._groups[group_id]
-            if self._matches_hints(group, hints):
+            if self._matches_filters(group, satisfied):
                 matched.append(group.copy())
+        for entry in satisfied:
+            effective_hints.filters.remove(entry)
+        return self._truncate(effective_hints, matched)
+
+    @driver_hints.truncated
+    def _truncate(self, hints, matched):
         return matched
 
     def list_group_users(self, group_id):
@@ -98,18 +111,17 @@ class _FakeGroupApi:
         return list(self.members.get(group_id, ()))
 
     @staticmethod
-    def _matches_hints(group, hints):
-        if not hints:
-            return True
-        for entry in hints.filters:
-            if entry['name'] != 'name' or entry['comparator'] != 'equals':
-                continue
+    def _is_ldap_name_filter(entry):
+        return (entry['name'] == 'name',
+                entry['comparator'] == 'equals',
+                not entry['case_sensitive']) == (True, True, True)
+
+    @staticmethod
+    def _matches_filters(group, filters):
+        for entry in filters:
             actual = group.get('name', '')
             expected = entry['value']
-            if entry['case_sensitive']:
-                if actual != expected:
-                    return False
-            elif actual.lower() != expected.lower():
+            if actual.lower() != expected.lower():
                 return False
         return True
 
@@ -613,6 +625,147 @@ class TestCcLdapClearance(unittest.TestCase):
                 {'target.group.id': 'cloud-admins',
                  'target.group.domain_id': CCADMIN},
                 {}, None))
+
+    def test_resolve_domain_id_handles_concurrent_domain_config_updates(self):
+        # Simulate another thread adding a domain config while
+        # _resolve_domain_id scans domain_configs.
+        fresh_driver = _make_driver(self.users, self.groups, self.members)
+        mutating_configs = {}
+
+        class _MutatingEntry(dict):
+            def get(self, key, default=None):
+                mutating_configs['new-domain'] = {'driver': object()}
+                return super().get(key, default)
+
+        mutating_configs[MONSOON3] = _MutatingEntry(
+            driver=self.monsoon_driver)
+        mutating_configs[CCADMIN] = {'driver': fresh_driver}
+
+        providers = SimpleNamespace(
+            identity_api=SimpleNamespace(domain_configs=mutating_configs))
+        with mock.patch.object(cc_ldap, 'PROVIDERS', providers):
+            self.assertEqual([], fresh_driver.list_groups_for_user(
+                'I999999', driver_hints.Hints()))
+            self.assertEqual(CCADMIN, fresh_driver._driver_domain_id)
+
+    def test_list_users_in_group_skips_ldap_user_lookup_for_uncleared_members(self):  # noqa: E501
+        self.users['TCC_SPOOF'] = {
+            'id': 'TCC_SPOOF',
+            'name': 'I000001',
+            'dn': 'CN=TCC_SPOOF,OU=Identities',
+        }
+        self.members['cloud-admins'].add('CN=TCC_SPOOF,OU=Identities')
+        self.ccadmin_driver.user.get_filtered_queries.clear()
+
+        users = self.ccadmin_driver.list_users_in_group(
+            'cloud-admins', driver_hints.Hints())
+        self.assertEqual({'I123456', 'TCC_BM_ANSL'},
+                         {user['id'] for user in users})
+        # Uncleared non-TCC members must not trigger per-user LDAP lookups.
+        self.assertEqual(
+            {'I123456', 'TCC_BM_ANSL', 'TCC_SPOOF'},
+            set(self.ccadmin_driver.user.get_filtered_queries))
+
+        # An empty group does not need to fetch the clearance group members.
+        self.groups['empty-grp'] = {
+            'id': 'empty-grp', 'name': 'CCADMIN_EMPTY_GROUP'}
+        self.members['empty-grp'] = set()
+        self.ccadmin_driver.group.group_member_queries.clear()
+        self.assertEqual([], self.ccadmin_driver.list_users_in_group(
+            'empty-grp', driver_hints.Hints()))
+        self.assertEqual(['empty-grp'],
+                         self.ccadmin_driver.group.group_member_queries)
+
+    def test_list_groups_for_user_with_limit_does_not_hide_clearance_or_allowlist(self):  # noqa: E501
+        # Order groups so operational and wrong-case groups come before
+        # clearance_group and allowlisted groups.
+        ordered_groups = {
+            'cloud-admins': {'id': 'cloud-admins',
+                             'name': 'CCADMIN_CLOUD_ADMINS'},
+            'wrong-case-grp': {'id': 'wrong-case-grp',
+                               'name': CLEARANCE_GROUP.lower()},
+            'wrong-case-registry': {'id': 'wrong-case-registry',
+                                    'name': 'ccadmin_registry_users'},
+            'clearance-grp': {'id': 'clearance-grp', 'name': CLEARANCE_GROUP},
+            'registry-users': {'id': 'registry-users',
+                               'name': 'CCADMIN_REGISTRY_USERS'},
+        }
+        ordered_members = {
+            'cloud-admins': {
+                'CN=I123456,OU=Identities',
+                'CN=I999999,OU=Identities',
+            },
+            'wrong-case-grp': {'CN=I123456,OU=Identities'},
+            'wrong-case-registry': {'CN=I999999,OU=Identities'},
+            'clearance-grp': {'CN=I123456,OU=Identities'},
+            'registry-users': {'CN=I999999,OU=Identities'},
+        }
+        driver = _make_driver(self.users, ordered_groups, ordered_members)
+        self.domain_configs[CCADMIN] = {'driver': driver}
+
+        # Cleared user with limit=1 still sees clearance even when the
+        # clearance group sits after the limit.
+        cleared_hints = driver_hints.Hints()
+        cleared_hints.set_limit(1)
+        cleared_groups = driver.list_groups_for_user('I123456', cleared_hints)
+        self.assertEqual(1, len(cleared_groups))
+        self.assertTrue(cleared_hints.limit['truncated'])
+
+        # Filtered lookup for clearance_group with limit=1 finds exact match
+        # even when a wrong-case group appears first.
+        exact_hints = driver_hints.Hints()
+        exact_hints.add_filter('name', CLEARANCE_GROUP, case_sensitive=False)
+        exact_hints.set_limit(1)
+        exact_groups = driver.list_groups_for_user('I123456', exact_hints)
+        self.assertEqual([CLEARANCE_GROUP], [g['name'] for g in exact_groups])
+        self.assertFalse(exact_hints.limit['truncated'])
+
+        # Uncleared user with empty allowlist and limit=1 gets [] without
+        # falsely reporting truncation.
+        empty_hints = driver_hints.Hints()
+        empty_hints.set_limit(1)
+        self.assertEqual([], driver.list_groups_for_user('I999999',
+                                                         empty_hints))
+        self.assertFalse(empty_hints.limit['truncated'])
+
+        # Uncleared user with allowlist and limit=1 still gets allowlisted
+        # group when it sits after non-allowlisted groups.
+        self.conf.set_override(
+            'uncleared_group_allowlist', ['CCADMIN_REGISTRY_USERS'],
+            group='cc_clearance')
+        self.addCleanup(self.conf.clear_override, 'uncleared_group_allowlist',
+                        group='cc_clearance')
+
+        allow_unfiltered = driver_hints.Hints()
+        allow_unfiltered.set_limit(1)
+        self.assertEqual(
+            ['CCADMIN_REGISTRY_USERS'],
+            [g['name'] for g in driver.list_groups_for_user(
+                'I999999', allow_unfiltered)])
+        self.assertFalse(allow_unfiltered.limit['truncated'])
+
+        # Filtered lookup for allowlisted group with limit=1 finds exact match
+        # even when a wrong-case group appears first.
+        allow_filtered = driver_hints.Hints()
+        allow_filtered.add_filter(
+            'name', 'CCADMIN_REGISTRY_USERS', case_sensitive=False)
+        allow_filtered.set_limit(1)
+        self.assertEqual(
+            ['CCADMIN_REGISTRY_USERS'],
+            [g['name'] for g in driver.list_groups_for_user(
+                'I999999', allow_filtered)])
+        self.assertFalse(allow_filtered.limit['truncated'])
+
+        # Unsatisfied filter (case_sensitive=True) leaves truncation to the
+        # caller, matching Keystone's driver_hints.truncated contract.
+        unsatisfied = driver_hints.Hints()
+        unsatisfied.add_filter(
+            'name', 'CCADMIN_REGISTRY_USERS', case_sensitive=True)
+        unsatisfied.set_limit(1)
+        res = driver.list_groups_for_user('I999999', unsatisfied)
+        self.assertEqual(['CCADMIN_REGISTRY_USERS'], [g['name'] for g in res])
+        self.assertEqual(1, len(unsatisfied.filters))
+        self.assertFalse(unsatisfied.limit['truncated'])
 
 
 if __name__ == '__main__':

@@ -76,7 +76,7 @@ class Identity(ldap_backend.Identity):
         if not isinstance(domain_configs, dict):
             return None
 
-        for candidate_id, entry in domain_configs.items():
+        for candidate_id, entry in list(domain_configs.items()):
             if isinstance(entry, dict) and entry.get('driver') is self:
                 self._driver_domain_id = candidate_id
                 return candidate_id
@@ -138,6 +138,29 @@ class Identity(ldap_backend.Identity):
         groups = self.group.list_user_groups_filtered(user_dn, hints)
         return any(group.get('name') == clearance_group for group in groups)
 
+    def _list_user_groups_untruncated(self, user_dn, hints):
+        if not hints or hints.limit is None:
+            return self.group.list_user_groups_filtered(user_dn, hints)
+        # Fetch all matching groups before clearance and allowlist checks so
+        # hints.limit cannot slice off clearance_group or allowlisted groups.
+        saved_limit = hints.limit
+        hints.limit = None
+        try:
+            return self.group.list_user_groups_filtered(user_dn, hints)
+        finally:
+            hints.limit = saved_limit
+
+    @staticmethod
+    def _apply_hints_limit(groups, hints):
+        if not hints or hints.limit is None or hints.filters:
+            return groups
+        list_limit = hints.limit['limit']
+        if len(groups) > list_limit:
+            hints.set_limit(list_limit, truncated=True)
+            return groups[:list_limit]
+        hints.set_limit(list_limit, truncated=False)
+        return groups
+
     def list_groups_for_user(self, user_id, hints):
         enforced, clearance_group, allowlist = self._clearance_state()
         if not enforced:
@@ -154,34 +177,37 @@ class Identity(ldap_backend.Identity):
         has_filters = bool(hints and hints.filters)
         if not has_filters:
             # Check clearance in the returned groups without an extra query.
-            groups = self.group.list_user_groups_filtered(user_dn, hints)
+            groups = self._list_user_groups_untruncated(user_dn, hints)
             if any(group.get('name') == clearance_group for group in groups):
-                return groups
+                return self._apply_hints_limit(groups, hints)
             if not allowlist:
-                return []
-            return [
+                return self._apply_hints_limit([], hints)
+            filtered = [
                 group for group in groups
                 if group.get('name') in allowlist
             ]
+            return self._apply_hints_limit(filtered, hints)
 
         name_filter = hints.get_exact_filter_by_name('name')
         if name_filter is not None and len(hints.filters) == 1:
             if name_filter['value'] == clearance_group:
-                groups = self.group.list_user_groups_filtered(user_dn, hints)
-                return [
+                groups = self._list_user_groups_untruncated(user_dn, hints)
+                filtered = [
                     group for group in groups
                     if group.get('name') == clearance_group
                 ]
+                return self._apply_hints_limit(filtered, hints)
 
         if self._user_is_cleared(user_ref, clearance_group):
             return self.group.list_user_groups_filtered(user_dn, hints)
         if not allowlist:
-            return []
-        groups = self.group.list_user_groups_filtered(user_dn, hints)
-        return [
+            return self._apply_hints_limit([], hints)
+        groups = self._list_user_groups_untruncated(user_dn, hints)
+        filtered = [
             group for group in groups
             if group.get('name') in allowlist
         ]
+        return self._apply_hints_limit(filtered, hints)
 
     def check_user_in_group(self, user_id, group_id):
         enforced, clearance_group, allowlist = self._clearance_state()
@@ -229,20 +255,25 @@ class Identity(ldap_backend.Identity):
             return super(Identity, self).list_users_in_group(group_id, hints)
 
         group_members = self.group.list_group_users(group_id)
+        member_ids = list(self._transform_group_member_ids(group_members))
+        if not member_ids:
+            return []
+
         cleared_members = set(
             self._transform_group_member_ids(
                 self.group.list_group_users(clearance_group_ref['id'])
             )
         )
         users = []
-        for user_id in self._transform_group_member_ids(group_members):
+        for user_id in member_ids:
+            is_cleared = user_id in cleared_members
+            if not is_cleared and not clearance.is_technical_user(user_id):
+                continue
             try:
                 user = self.user.get_filtered(user_id)
             except exception.UserNotFound:
                 continue
-            if user_id in cleared_members:
-                users.append(user)
-            elif clearance.is_technical_user(user.get('name')):
+            if is_cleared or clearance.is_technical_user(user.get('name')):
                 users.append(user)
         return users
 
