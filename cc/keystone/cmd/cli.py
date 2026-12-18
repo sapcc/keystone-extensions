@@ -65,11 +65,12 @@ class Doctor(BaseApp):
     def add_argument_parser(cls, subparsers):
         parser = super(Doctor, cls).add_argument_parser(subparsers)
         parser.add_argument(
-            '--ignore', nargs='?', action='append', default=[],
+            '--ignore', nargs='?', action='append', default=None,
             metavar='SYMPTOM',
             help='Repeatable argument naming a check (including symptom_) to '
                  'ignore for the exit status. Ignored checks still run and '
-                 'report warnings to stdout.')
+                 'report warnings to stdout. Overrides [cc_doctor] ignore '
+                 'in the config file (default: no ignored checks).')
         return parser
 
     @staticmethod
@@ -577,6 +578,12 @@ command_opt = cfg.SubCommandOpt('command',
 
 def main(argv=None, config_files=None):
     CONF.register_cli_opt(command_opt)
+    CONF.register_opt(
+        cfg.ListOpt('ignore', default=[],
+                    help='Check names (including symptom_) to ignore for the '
+                         'doctor exit status. Ignored checks still run and '
+                         'report warnings to stdout.'),
+        group='cc_doctor')
     CONF.register_opt(
         cfg.IntOpt('user_tolerance_days', default=14,
                    help='How many days to retain assignments for missing users.'),
