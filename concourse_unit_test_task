@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+
+set -ex
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get install -y \
+  python3-venv
+python3 -m venv "$HOME/.local/tools"
+source "$HOME/.local/tools/bin/activate"
+pip install -U \
+  pip \
+  bindep \
+  tox
+
+cd source
+set +e
+PKGS=$(bindep -b test)
+rc=$?
+set -e
+if [ "$rc" -gt 1 ]; then
+  exit "$rc"
+fi
+if [ -n "$PKGS" ]; then
+  apt-get install -y $PKGS
+fi
+git config --global --add safe.directory "$PWD"
+
+export TOX_CONSTRAINTS_FILE=https://raw.githubusercontent.com/sapcc/requirements/stable/2025.1-m3/upper-constraints.txt
+tox -e py312,pep8 \
+  --skip-missing-interpreters=false

@@ -3,7 +3,8 @@ import unittest
 import urllib.parse
 from OpenSSL import crypto
 
-from .cc_x509 import parse_certificate
+from cc.keystone.auth.plugins.cc_x509 import parse_certificate
+
 
 class TestParseCertificate(unittest.TestCase):
     pem_data = """MIIDFzCCAf+gAwIBAgIUUo3uRErHxc+83JX0JOKZUkOMLLMwDQYJKoZIhvcNAQEL
