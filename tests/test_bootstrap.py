@@ -222,8 +222,8 @@ class BootstrapTests(unit.SQLDriverOverrides, unit.TestCase):
             'domain': 'ccadmin', 'role': 'admin',
         })
         with mock.patch.object(bootstrap, 'LOG') as log:
-            with self.assertRaises(bootstrap.BootstrapError) as error:
-                self.bootstrap.apply(self.data)
+            error = self.assertRaises(bootstrap.BootstrapError,
+                                      self.bootstrap.apply, self.data)
 
         PROVIDERS.assignment_api.get_grant(
             self.native.admin_role_id, user_id=self.native.admin_user_id,
@@ -236,7 +236,7 @@ class BootstrapTests(unit.SQLDriverOverrides, unit.TestCase):
         PROVIDERS.assignment_api.get_grant(
             self.native.admin_role_id, group_id=group['id'],
             project_id=project['id'])
-        self.assertIn('1 bootstrap operation(s) failed', str(error.exception))
+        self.assertIn('1 bootstrap operation(s) failed', str(error))
         self.assertIn('MISSING_GROUP', str(log.error.call_args_list))
         driver.create_group.assert_not_called()
 
@@ -254,8 +254,8 @@ class BootstrapTests(unit.SQLDriverOverrides, unit.TestCase):
         with mock.patch.object(PROVIDERS.resource_api, 'create_project',
                                side_effect=fail_one_project), \
                 mock.patch.object(bootstrap, 'LOG') as log:
-            with self.assertRaises(bootstrap.BootstrapError) as error:
-                self.bootstrap.apply(self.data)
+            error = self.assertRaises(bootstrap.BootstrapError,
+                                      self.bootstrap.apply, self.data)
 
         project = PROVIDERS.resource_api.get_project_by_name(
             'service', 'default')
@@ -264,10 +264,10 @@ class BootstrapTests(unit.SQLDriverOverrides, unit.TestCase):
         PROVIDERS.assignment_api.get_grant(
             self.native.admin_role_id, group_id=group['id'],
             project_id=project['id'])
-        self.assertIn('1 bootstrap operation(s) failed', str(error.exception))
+        self.assertIn('1 bootstrap operation(s) failed', str(error))
         self.assertIn('projects[0]', str(log.error.call_args_list))
         self.assertNotIn(secret, str(log.error.call_args_list))
-        self.assertNotIn(secret, str(error.exception))
+        self.assertNotIn(secret, str(error))
 
         self.bootstrap.apply(self.data)
         PROVIDERS.resource_api.get_project_by_name(
@@ -282,8 +282,8 @@ class BootstrapTests(unit.SQLDriverOverrides, unit.TestCase):
         with mock.patch.object(PROVIDERS.catalog_api, 'update_endpoint',
                                side_effect=RuntimeError('endpoint failed')), \
                 mock.patch.object(bootstrap, 'LOG') as log:
-            with self.assertRaises(bootstrap.BootstrapError) as error:
-                self.bootstrap.apply(self.data)
+            error = self.assertRaises(bootstrap.BootstrapError,
+                                      self.bootstrap.apply, self.data)
 
         endpoints = [endpoint for endpoint in
                      PROVIDERS.catalog_api.list_endpoints()
@@ -293,7 +293,7 @@ class BootstrapTests(unit.SQLDriverOverrides, unit.TestCase):
         services = PROVIDERS.catalog_api.list_services()
         self.assertIn('other', {service['name'] for service in services})
         PROVIDERS.identity_api.get_group_by_name('administrators', 'default')
-        self.assertIn('1 bootstrap operation(s) failed', str(error.exception))
+        self.assertIn('1 bootstrap operation(s) failed', str(error))
         self.assertIn('endpoints[0]', str(log.error.call_args_list))
 
     def test_passwords_are_not_logged_when_insecure_debug_is_false(self):
@@ -328,10 +328,10 @@ class BootstrapTests(unit.SQLDriverOverrides, unit.TestCase):
                                 contextlib.redirect_stdout(stream), \
                                 contextlib.redirect_stderr(stream):
                             if phase == 'failure':
-                                with self.assertRaises(
-                                        bootstrap.BootstrapError) as error:
-                                    bootstrap.run(path)
-                                error_message = str(error.exception)
+                                error = self.assertRaises(
+                                    bootstrap.BootstrapError,
+                                    bootstrap.run, path)
+                                error_message = str(error)
                             else:
                                 bootstrap.run(path)
                         output = '\n'.join(captured.output + [
@@ -602,9 +602,9 @@ class BootstrapTests(unit.SQLDriverOverrides, unit.TestCase):
         driver.get_group_by_name.side_effect = exception.GroupNotFound(
             group_id='CCADMIN_CLOUD_ADMINS')
         with mock.patch.object(bootstrap, 'LOG') as log:
-            with self.assertRaises(bootstrap.BootstrapError) as error:
-                self.bootstrap.apply(self.data)
-        self.assertIn('2 bootstrap operation(s) failed', str(error.exception))
+            error = self.assertRaises(bootstrap.BootstrapError,
+                                      self.bootstrap.apply, self.data)
+        self.assertIn('2 bootstrap operation(s) failed', str(error))
         self.assertIn('CCADMIN_CLOUD_ADMINS', str(log.error.call_args_list))
         self.assertIn('ccadmin', str(log.error.call_args_list))
         driver.create_group.assert_not_called()

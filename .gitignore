@@ -3,3 +3,5 @@ keystone_extensions.egg-info
 dist
 .eggs
 .venv
+.stestr
+.tox
